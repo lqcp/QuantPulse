@@ -61,14 +61,14 @@ def verify_manifest(apk, aapt2):
             "Invalid release version")
     report = subprocess.check_output([aapt2, "dump", "badging", apk], encoding="utf-8")
     package = next(line for line in report.splitlines() if line.startswith("package: "))
-    fields = dict(re.findall(r"(name|versionCode|versionName)='([^']+)'", package))
+    fields = dict(re.findall(r"(?:^|\s)(name|versionCode|versionName)='([^']+)'", package))
     require(fields == {"name": "cn.gqlab.pulse", "versionName": version, "versionCode": code},
-            "Unexpected package or version")
+            f"Unexpected package or version: {fields!r}")
     require("sdkVersion:'26'" in report.splitlines() and "targetSdkVersion:'35'" in report.splitlines(),
             "Unexpected SDK levels")
     permissions = sorted(re.findall(r"^uses-permission[^:]*: name='([^']+)'", report, re.M))
     require(permissions == ["android.permission.INTERNET", "android.permission.REQUEST_INSTALL_PACKAGES"]
-            and "application-debuggable" not in report, "Unexpected Android privileges")
+            and "application-debuggable" not in report, f"Unexpected Android privileges: {permissions!r}")
     print(f"Verified unsigned cn.gqlab.pulse {version} ({code}), {apk.stat().st_size} bytes")
 
 
