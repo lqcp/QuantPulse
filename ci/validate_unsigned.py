@@ -52,6 +52,56 @@ def assemble(resources, dex_folder, output):
                 "resources.arsc must be uncompressed")
 
 
+def validate_binary(data, version, code):
+    """Decode the typed AXML fields instead of depending on human-facing SDK labels."""
+    def uint(at):
+        return struct.unpack_from("<I", data, at)[0]
+    def pool_string(at, utf8):
+        def length(offset, unit):
+            v = int.from_bytes(data[offset:offset+unit], "little")
+            flag = 1 << (8 * unit - 1)
+            offset += unit
+            if v & flag:
+                v = (v - flag) * (2 * flag) + int.from_bytes(data[offset:offset+unit], "little")
+                offset += unit
+            return v, offset
+        if utf8:
+            _, at = length(at, 1)
+        count, at = length(at, 1 if utf8 else 2)
+        return (data[at:at+count].decode() if utf8 else
+                data[at:at+2*count].decode("utf-16-le"))
+    require(struct.unpack_from("<HHI", data) == (3, 8, len(data)), "Invalid binary XML")
+    pos, strings, tags, permissions = 8, [], {}, []
+    while pos < len(data):
+        kind, head, size = struct.unpack_from("<HHI", data, pos)
+        require(8 <= head <= size <= len(data)-pos, "Bad AXML chunk")
+        if kind == 1:
+            start = pos + uint(pos+20)
+            utf8 = bool(uint(pos+16) & 256)
+            strings = [pool_string(start + uint(pos+head+4*i), utf8)
+                       for i in range(uint(pos+8))]
+        if kind == 0x102:
+            elem = pos + head
+            name = strings[uint(elem+4)]
+            start, width, count = struct.unpack_from("<HHH", data, elem+8)
+            attrs = {}
+            for i in range(count):
+                a = elem + start + width*i
+                value = uint(a+16)
+                attrs[strings[uint(a+4)]] = strings[value] if data[a+15] == 3 else value
+            if name.startswith("uses-permission"):
+                permissions.append(attrs["name"])
+            tags[name] = attrs
+        pos += size
+    manifest, sdk, app = tags["manifest"], tags["uses-sdk"], tags["application"]
+    require((manifest["package"], manifest["versionCode"], manifest["versionName"]) ==
+            ("cn.gqlab.pulse", code, version), "Manifest mismatch")
+    require((sdk["minSdkVersion"],sdk["targetSdkVersion"]) == (26,35), "Unexpected SDK levels")
+    require(sorted(permissions)==["android.permission.INTERNET","android.permission.REQUEST_INSTALL_PACKAGES"]
+            and not app.get("debuggable") and not app["allowBackup"] and not app["usesCleartextTraffic"]
+            and not tags["provider"]["exported"], "Unexpected Android privileges")
+
+
 def verify_manifest(apk, aapt2):
     xml = ET.parse(MOBILE / "AndroidManifest.xml").getroot()
     version = xml.attrib[ANDROID + "versionName"]
@@ -64,11 +114,8 @@ def verify_manifest(apk, aapt2):
     fields = dict(re.findall(r"(?:^|\s)(name|versionCode|versionName)='([^']+)'", package))
     require(fields == {"name": "cn.gqlab.pulse", "versionName": version, "versionCode": code},
             f"Unexpected package or version: {fields!r}")
-    require("sdkVersion:'26'" in report.splitlines() and "targetSdkVersion:'35'" in report.splitlines(),
-            "Unexpected SDK levels")
-    permissions = sorted(re.findall(r"^uses-permission[^:]*: name='([^']+)'", report, re.M))
-    require(permissions == ["android.permission.INTERNET", "android.permission.REQUEST_INSTALL_PACKAGES"]
-            and "application-debuggable" not in report, f"Unexpected Android privileges: {permissions!r}")
+    with zipfile.ZipFile(apk) as z:
+        validate_binary(z.read("AndroidManifest.xml"), version, int(code))
     print(f"Verified unsigned cn.gqlab.pulse {version} ({code}), {apk.stat().st_size} bytes")
 
 
