@@ -100,6 +100,9 @@ def status(directory, mode, ready):
     try:
         cmd = read(request(directory, mode))
         if cmd.get('active'):
+            # Keep the stop action available even if the worker ledger or
+            # service state is unreadable. Only stop() releases this budget.
+            out.update(budget=cmd['budget'], rounds=cmd['rounds'])
             book = read(ledger(directory, mode))
             if book.get('session') != cmd['session']:
                 book = cmd
@@ -109,7 +112,7 @@ def status(directory, mode, ready):
             if phase not in ('paused','running','pending','blocked'):
                 raise ValueError('phase')
             reason = book.get('reason','') or ('' if active else '运行已中断，请核对账户后停止本次任务。')
-            out.update(state=phase, active=active, budget=cmd['budget'], rounds=cmd['rounds'],
+            out.update(state=phase, active=active,
                        remaining=number(book.get('remaining',cmd['budget'])),
                        quantity=number(book.get('quantity','0')),
                        reason=''.join(c for c in reason if c.isprintable())[:70])

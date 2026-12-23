@@ -246,9 +246,15 @@ class _Book:
             r=response if response is not None else self.b.order(p['id'])
             require(r['symbol']==SYMBOL and r['side']=='SELL' and r['positionSide']=='SHORT'
                     and r['clientOrderId']==p['id'], 'AMBIGUOUS')
-            if r['status']=='NEW' and dec(r['executedQty'])==0:
+            filled=dec(r['executedQty'])
+            if r['status']=='NEW' and filled==0:
                 return self.wait(p,'WAIT_SHORT')
-            if r['status']!='FILLED' or dec(r['executedQty'])!=dec(p['qty']):
+            if r['status']!='FILLED' or filled!=dec(p['qty']):
+                # A confirmed terminal zero-fill has no outstanding order.
+                # Pause for manual BNB handling, never retry this session.
+                if filled==0 and r['status'] in ('REJECTED','CANCELED','EXPIRED','EXPIRED_IN_MATCH'):
+                    l['pending']=None
+                    self.log('failed',action=kind,id=p['id'],status=r['status'])
                 raise Blocked('SHORT_FAILED')
             require(dec(r['avgPrice'])>0, 'AMBIGUOUS')
             l.update(short=p['qty'],phase='initial_margin',entry=fmt(dec(r['avgPrice'])))

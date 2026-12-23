@@ -3,12 +3,31 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import control
 import test_control as fixtures
 
 
 STRATEGY = "bnb_fee_hedge"
+
+
+class BnbSessionStatus(unittest.TestCase):
+    def test_unreadable_worker_keeps_stop_available(self):
+        b = control.bnb_control
+        cmd = dict(active=True, session="a1"*16, budget="15.00", rounds=48)
+        for mode in ("live", "paper"):
+            for ledger in (ValueError("invalid ledger"), {}):
+                with self.subTest(mode=mode, ledger=ledger), \
+                        patch.object(b, "read", side_effect=[cmd, ledger]), \
+                        patch.object(b, "running", side_effect=OSError("unreachable")):
+                    status = json.loads(b.status(Path("fixture"), mode, True))
+                    self.assertEqual(status["state"], "blocked")
+                    self.assertFalse(status["ready"])
+                    self.assertFalse(status["active"])
+                    self.assertEqual(status["budget"], cmd["budget"])
+                    self.assertEqual(status["rounds"], cmd["rounds"])
+                    self.assertEqual(status["remaining"], "0")
 
 
 class BnbController(unittest.TestCase):

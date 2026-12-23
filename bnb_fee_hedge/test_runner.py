@@ -232,6 +232,29 @@ class TickTests(unittest.TestCase):
         self.assertEqual(out['reasonCode'],'POSITION_MISMATCH')
         self.assertEqual(len(self.b.posts),3)
 
+    def test_only_verified_terminal_zero_fill_clears_short_intent(self):
+        for status,qty,match,cleared in (
+                ('REJECTED','0',True,True), ('EXPIRED','0',True,True),
+                ('EXPIRED_IN_MATCH','0',True,True), ('CANCELED','0',True,True),
+                ('EXPIRED','0.01',True,False), ('REJECTED','0',False,False),
+                ('UNKNOWN','0',True,False)):
+            with self.subTest(status=status,qty=qty,match=match):
+                self.b=SimBroker()
+                def receipt(cid,requested):
+                    self.b._post('short')
+                    return dict(symbol='BNBUSDT',clientOrderId=cid if match else 'other',
+                                side='SELL',positionSide='SHORT',executedQty=qty,status=status)
+                with patch.object(self.b,'short',side_effect=receipt):
+                    r=self.run_tick()
+                    self.assertFalse(r['active'])
+                    self.assertEqual(r['state'],'paused')
+                    self.assertEqual(r['reasonCode'],'SHORT_FAILED' if match else 'AMBIGUOUS')
+                    self.assertEqual(r['_ledger']['pending'] is None,cleared)
+                    self.assertEqual(r['_ledger']['phase'],'bought')
+                    self.assertEqual(self.b.marks[-1],r)
+                    self.run_tick(r,T+1)
+                    self.assertEqual(self.b.posts,['buy','short'])
+
     def test_partial_order_is_frozen(self):
         def partial(cid,qty):
             return dict(symbol='BNBUSDT',clientOrderId=cid,side='SELL',positionSide='SHORT',
