@@ -1,0 +1,43 @@
+name: QuantPulse CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: quantpulse-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    if: github.repository_id == '1509139944' && github.repository_owner_id == '308619778'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Select JDK 17
+        shell: bash
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+      - name: Test BNB, Android lifecycle and updater
+        run: bash release15/check.sh
+      - name: Build unsigned application and package paper strategy
+        run: |
+          bash ci/android-build.sh
+          python3 -B ci/package.py
+      - name: Save offline build and strategy package
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: quantpulse-${{ github.sha }}
+          path: |
+            dist/QuantPulse-unsigned.apk
+            dist/bnb_fee_hedge.zip
+            dist/manifest.json
+          if-no-files-found: error
+          retention-days: 3
