@@ -332,7 +332,7 @@ def run(w,legacy=False):
    public String toString(){return text;}
    public static String quote(String s){return "\""+s.replace("\\","\\\\").replace("\"","\\\"")+"\"";}
    private java.util.regex.Matcher entries(){
-     return java.util.regex.Pattern.compile("\"([^\"]+)\":(\"[^\"]*\"|\\[[^\\]]*\\]|\\{[^{}]*\\}|-?[0-9]+(?:\\.[0-9]+)?|true|false|null)").matcher(text);
+     return java.util.regex.Pattern.compile("\"([^\"]+)\":(\"(?:[^\"\\\\]|\\\\.)*\"|\\[[^\\]]*\\]|\\{[^{}]*\\}|-?[0-9]+(?:\\.[0-9]+)?|true|false|null)").matcher(text);
    }
    public int length(){int n=0;java.util.regex.Matcher m=entries();while(m.find())n++;return n;}
    private String raw(String k){
@@ -342,7 +342,7 @@ def run(w,legacy=False):
    }
    public Object opt(String k){
      String s=raw(k);
-     if(s.startsWith("\""))return s.substring(1,s.length()-1);
+     if(s.startsWith("\""))return s.substring(1,s.length()-1).replace("\\\"","\"").replace("\\\\","\\");
      if("true".equals(s)||"false".equals(s))return Boolean.valueOf(s);
      if(s.matches("-?[0-9]+"))return Long.valueOf(s);
      if(s.matches("-?[0-9]+\\.[0-9]+"))return Double.valueOf(s);

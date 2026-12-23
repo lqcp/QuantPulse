@@ -1,16 +1,17 @@
 {
   "strategy_id": "bnb_fee_hedge",
   "name": "BNB 手续费对冲策略",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "kind": "fee_hedge",
   "symbol": "BNBUSDT",
   "scope": "account",
-  "entrypoint": "hedge.py",
+  "entrypoint": "runner.py",
   "modes": [
     "preview",
-    "paper"
+    "paper",
+    "live"
   ],
-  "live": false,
+  "live": true,
   "params": {
     "budgetUSDT": {
       "type": "decimal",
@@ -28,5 +29,6 @@
     "convert_buffer_pct": 1,
     "fee_buffer_pct": 0.1,
     "taker_pct": 0.036
-  }
+  },
+  "autoStart": false
 }

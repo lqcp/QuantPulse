@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / 'bnb_fee_hedge'
 DIST = ROOT / 'dist'
 FILES = ('README.md', 'hedge.py', 'integrate.py', 'manifest.json',
-         'plaza.css', 'plaza.js', 'simulate.py', 'test_hedge.py')
+         'plaza.css', 'plaza.js', 'simulate.py', 'test_hedge.py', 'runner.py', 'exchange.py', 'test_runner.py')
 ANDROID = '{http://schemas.android.com/apk/res/android}'
 
 
@@ -22,9 +22,9 @@ def check_module():
         if p.is_symlink() or not p.is_file() or p.stat().st_size > 250_000:
             raise ValueError('Invalid strategy input ' + name)
     meta = json.loads((MODULE / 'manifest.json').read_text(encoding='utf-8'))
-    if (meta.get('strategy_id') != 'bnb_fee_hedge' or meta.get('live') is not False
-            or meta.get('modes') != ['preview','paper'] or meta.get('entrypoint') != 'hedge.py'):
-        raise ValueError('Unexpected strategy or real trading enabled')
+    if (meta.get('strategy_id') != 'bnb_fee_hedge' or meta.get('live') is not True or meta.get('autoStart') is not False
+            or meta.get('modes') != ['preview','paper','live'] or meta.get('entrypoint') != 'runner.py'):
+        raise ValueError('Unexpected strategy or automatic start enabled')
 
 
 def package_module():

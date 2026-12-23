@@ -66,10 +66,19 @@ final class ControlExercise extends Exercise {
     assert !s.contains(KEY)&&!s.contains(SECRET)&&!s.contains("synthetic");
     assert previousProof.isEmpty()||!s.contains(previousProof);
   }
+  private static volatile boolean bnbPaper,bnbLive,bnbWrong;
+  private static String hedge(String mode,boolean active){
+    return new JSONObject().put("mode",bnbWrong?"mismatch":mode)
+        .put("active",active).put("state",active?"running":"stopped")
+        .put("ready",true).put("reason","").put("budget",active?"50.00":"0")
+        .put("remaining",active?"32.90":"0").put("quantity",active?"0.02":"0")
+        .put("rounds",active?48:0).put("privateField","UNTRUSTED_NOTE").toString();
+  }
   private static String status(){
     // Unknown server fields and raw messages are deliberately hostile to pass-through.
     return new JSONObject().put("ip",serverIP).put("asOf",now()+asOfOffset).put("liveBound",bound)
         .put("liveRunning",running).put("paperRunning",paper).put("busy",busy)
+        .put("bnbPaper",hedge("paper",bnbPaper)).put("bnbLive",hedge("live",bnbLive))
         .put("lastId",lastId).put("result",outcome).put("strategy","UNTRUSTED_SCOPE")
         .put("available",bound?"75.25":"0").put("cap",cap).put("ready",ready)
         .put("key",KEY).put("secret",SECRET).put("message","UNTRUSTED_NOTE").toString();
@@ -131,7 +140,15 @@ final class ControlExercise extends Exercise {
           assert message.length<=390;
           expectedParams="";
         }else assert !inner.has("params")&&!inner.has("schedule")&&expectedParams.isEmpty();
-        if(funds){
+        boolean bnb=op.equals("bnb_start")||op.equals("bnb_stop");
+        if(bnb){
+          assert inner.getString("strategy").equals("bnb_fee_hedge");
+          assert !inner.has("isolated")&&!inner.has("hedge");
+          if(op.equals("bnb_start")){
+            assert "50.00".equals(inner.getString("cap"))&&inner.getLong("rounds")==48;
+            assert Boolean.TRUE.equals(inner.opt("dedicated"));
+          }else assert !inner.has("cap")&&!inner.has("dedicated")&&!inner.has("rounds");
+        }else if(funds){
           assert Set.of("zhipu","rotate236").contains(expectedStrategy);
           assert expectedStrategy.equals(inner.getString("strategy"));
           assert Boolean.TRUE.equals(inner.opt("isolated")) && Boolean.TRUE.equals(inner.opt("hedge"));
@@ -143,7 +160,10 @@ final class ControlExercise extends Exercise {
           }else assert !inner.has("strategy");
         }
         outcome="ok";
-        if(op.equals("bind")){
+        if(bnb){
+          if(env.equals("live")){assert bound;bnbLive=op.equals("bnb_start");}
+          else bnbPaper=op.equals("bnb_start");
+        }else if(op.equals("bind")){
           assert env.equals("live")&&!running&&!inner.has("cap");
           assert KEY.equals(inner.getString("key"))&&SECRET.equals(inner.getString("secret"));
           bound=true;
@@ -432,7 +452,7 @@ final class ControlExercise extends Exercise {
       tap(REVIEW);
     }else{
       assert button("启动"+ZHIPU)!=null&&button("启动"+ROTATE)!=null;
-      assert text().contains("运行中策略净投入本金合计  "+cap+" USDT");
+      assert text().contains("智谱和轮选净投入本金合计（不含 BNB）  "+cap+" USDT");
       tap(label);
       noAddress();
       assert inputs().isEmpty()&&button(ZHIPU)!=null&&button(ROTATE)!=null;
@@ -512,6 +532,73 @@ final class ControlExercise extends Exercise {
     assert bridge.sync("synthetic");
     result(view,"onSync","ok","paper","0","");
     assert !bridge.openPlan(proposal("zhipu",BASE));
+  }
+  private static void bnbTests()throws Exception{
+    int count=submitted;
+    String phrase="BNB专用并接受全账户扣费";
+    assert !bridge.bnbRequest("start","0","1")&&!bridge.bnbRequest("start","50.000","48");
+    assert !bridge.bnbRequest("start","50","49")&&!bridge.bnbRequest("start","50","0");
+    assert !bridge.bnbRequest("start","50","1.1")&&!bridge.bnbRequest("stop","1","");
+    assert !bridge.bnbRequest("status","","")&&!bridge.bnbRequest("start",null,null);
+    view.script="";
+    assert bridge.bnbStatus()&&!bridge.bnbStatus()&&!bridge.bnbRequest("start","50.00","48");
+    waitFor(()->view.script.contains("onBnbStatus('ok'"));
+    assert view.script.endsWith(",'live')")&&view.script.contains("\\\"state\\\":\\\"stopped\\\"");
+    assert !view.script.contains("UNTRUSTED_NOTE");
+    noAddress();
+    // Suppress a queued response from an earlier mode, even if the mode switches back.
+    view.script="";
+    assert bridge.bnbStatus()&&bridge.selectMode("paper","91")&&bridge.selectMode("live","92");
+    until(()->Handler.todo.isEmpty());
+    assert !view.script.contains("onBnbStatus");
+    for(int test=0; test<4; ++test){
+      bnbWrong=test==0; asOfOffset=test==1?-240:0; busy=test==2; ready=test!=3;
+      view.script="";
+      assert bridge.bnbRequest("start","50.00","48");
+      waitFor(()->view.script.contains("onBnbStatus('error'"));
+      assert submitted==count&&AlertDialog.showing==null;
+    }
+    bnbWrong=false;asOfOffset=0;busy=false;ready=true;
+    assert bridge.bnbRequest("start","50.00","48");
+    waitFor(()->button("确认启动对冲")!=null);
+    assert inputs().size()==1&&text().contains("50.00 USDT")&&text().contains("48 轮");
+    assert text().contains("其他交易")&&text().contains(phrase);
+    inputs().get(0).setText("启动");
+    tap("确认启动对冲");
+    assert activity.launched==null&&submitted==count;
+    Button old=button("确认启动对冲");
+    tap("取消");old.click.click(old);
+    assert view.script.contains("onBnbStatus('cancelled'")&&AlertDialog.showing==null;
+    assert bridge.bnbRequest("start","50.00","48");
+    waitFor(()->button("确认启动对冲")!=null);
+    inputs().get(0).setText(phrase);tap("确认启动对冲");
+    unlock("");
+    assert submitted==count&&!bnbLive;
+    close();
+    for(String env:new String[]{"live","paper"}){
+      boolean real=env.equals("live");
+      if(!real) assert bridge.selectMode("paper","93");
+      for(boolean start:new boolean[]{true,false}){
+        String action=start?"start":"stop", label=start?"确认启动对冲":"确认停止对冲";
+        String op=env+"/bnb_"+action;
+        view.script="";
+        assert bridge.bnbRequest(action,start?"50.00":"",start?"48":"");
+        waitFor(()->button(label)!=null);
+        assert !bridge.bnbStatus()&&!bridge.bnbRequest("start","50.00","48");
+        if(!start)assert text().contains("保留已有仓位");
+        if(real&&start)inputs().get(0).setText(phrase);
+        if(!real)expected=op;
+        Button prior=button(label);
+        tap(label);prior.click.click(prior);
+        if(real)unlock(op);
+        waitFor(()->view.script.contains("onBnbStatus('ok'"));
+        assert submitted==++count&&!running&&!paper;
+        assert (real?bnbLive:bnbPaper)==start&&!(real?bnbPaper:bnbLive);
+        assert view.script.endsWith(",'"+env+"')")&&!view.script.contains("UNTRUSTED_NOTE");
+        clean(view.script);noAddress();close();
+      }
+    }
+    System.out.println("Mock BNB: validation, fresh state, mode isolation, exclusive budget confirmation, device unlock, encrypted start/stop, replay guard PASS");
   }
   static void test()throws Exception{
     KeyPairGenerator gen=KeyPairGenerator.getInstance("RSA");
@@ -672,8 +759,9 @@ final class ControlExercise extends Exercise {
     ready=true;
     assert !running&&submitted==15;
     close();
+    bnbTests();
     bridge.forget();until(()->!SharedPreferences.exists);
-    assert !bridge.openControl();
+    assert !bridge.openControl()&&!bridge.bnbStatus()&&!bridge.bnbRequest("start","50","48");
     view.script="";
     assert bridge.sync("synthetic");result(view,"onSync","ok","paper","0","");
     open("启动策略");noLiveStart();tap("启动策略");
@@ -682,7 +770,7 @@ final class ControlExercise extends Exercise {
     assert paper&&!running;
     open("停止策略");tap("停止策略");
     complete("paper/stop","立即停止",false);
-    assert !paper&&submitted==17;
+    assert !paper&&submitted==21;
     close();
     bridge.forget();until(()->!SharedPreferences.exists);
     activity.onPause();activity.onDestroy();

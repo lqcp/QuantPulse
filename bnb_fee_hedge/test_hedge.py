@@ -8,8 +8,9 @@ T=M.asof
 class BnbTest(unittest.TestCase):
     def test_registration(self):
         with open("manifest.json") as f: doc=json.load(f)
-        self.assertEqual((doc["name"],doc["strategy_id"],doc["live"]),(NAME,ID,False))
-        self.assertNotIn("live",doc["modes"])
+        self.assertEqual((doc["name"],doc["strategy_id"],doc["live"]),(NAME,ID,True))
+        self.assertEqual(doc["modes"], ["preview","paper","live"])
+        self.assertIs(doc["autoStart"],False)
     def test_input(self):
         for n in ["-1","1e3","0","10.003",True,None," NaN","Infinity","","1,000"]:
             with self.assertRaises(ValueError):plan(n,M)

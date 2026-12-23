@@ -1,0 +1,30 @@
+{
+  "abi": 1,
+  "engine_id": "ROTATE236",
+  "strategy_id": "rotate236",
+  "name": "\u57fa\u51c6\u7b56\u7565 \u00b7 236 \u5408\u7ea6\u8f6e\u9009",
+  "version": "baseline-20261217-v1",
+  "schedule": null,
+  "limits": {
+    "days": [
+      30,
+      90
+    ],
+    "stop": [
+      1,
+      100
+    ],
+    "samples": [
+      1,
+      90
+    ],
+    "score": [
+      0,
+      50
+    ],
+    "usage": [
+      1,
+      100
+    ]
+  }
+}

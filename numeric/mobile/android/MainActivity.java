@@ -105,7 +105,7 @@ public final class MainActivity extends Activity {
     private WebView page;
     private Updater updater;
     private Control control;
-    private long controlEpoch;
+    private long controlEpoch, bnbSequence, bnbPending;
     private boolean pairing;
     private boolean foreground;
     private long generation;
@@ -430,6 +430,13 @@ public final class MainActivity extends Activity {
         }
         @JavascriptInterface public boolean loadControl() { return requestControl(false); }
         @JavascriptInterface public boolean openControl() { return requestControl(true); }
+        @JavascriptInterface public boolean bnbStatus() {
+            return requestBnb("status", "", "");
+        }
+        @JavascriptInterface public boolean bnbRequest(String action, String budget, String rounds) {
+            if (!Control.validBnb(action, budget, rounds)) return false;
+            return requestBnb(action, budget, rounds);
+        }
         @JavascriptInterface public boolean openPlan(String json) {
             if (json == null || json.isEmpty() || json.length() > 512) return false;
             synchronized (LOCK) {
@@ -504,7 +511,37 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean requestBnb(String action, String budget, String rounds) {
+        synchronized (LOCK) {
+            final long epoch = controlEpoch;
+            if (bnbPending != 0 || !controlCurrent(epoch)) return false;
+            final String env = mode, nonce = modeNonce;
+            final long seq = ++bnbSequence;
+            bnbPending = seq;
+            if (main.post(() -> {
+                synchronized (LOCK) {
+                    if (bnbPending != seq || !controlCurrent(epoch) || !env.equals(mode)
+                            || !nonce.equals(modeNonce) || isFinishing() || isDestroyed()) return;
+                }
+                control.bnb(epoch, env, nonce, seq, action, budget, rounds);
+            })) return true;
+            bnbPending = 0;
+            return false;
+        }
+    }
+
+    void bnbResult(long epoch, long seq, String env, String status, String payload) {
+        synchronized (LOCK) {
+            if (bnbPending != seq || epoch != controlEpoch || !mode.equals(env)) return;
+            bnbPending = 0;
+            if (!controlCurrent(epoch)) return;
+        }
+        evaluate("typeof window.onBnbStatus==='function'&&window.onBnbStatus('" + status
+                + "'," + JSONObject.quote(payload) + ",'" + env + "')");
+    }
+
     private void invalidateControlLocked() {
+        bnbPending = 0;
         controlEpoch++;
         main.post(control::reset);
     }
@@ -748,7 +785,7 @@ public final class MainActivity extends Activity {
         main.removeCallbacks(pageTimeout);
         synchronized (LOCK) {
             foreground = false;
-            if (!control.awaitingUnlock()) controlEpoch++;
+            if (!control.awaitingUnlock()) { controlEpoch++; bnbPending = 0; }
             cancelLocked();
         }
         control.pause();

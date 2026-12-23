@@ -1,0 +1,35 @@
+Ran 99 tests in 3.092s
+OK
+PASS bounded -4131 retries, active guard, exact residuals, restart, lost receipts and sibling isolation
+PASS exact local quotes, merged leg funding, split rounding, opposite payments and refusal cases
+PASS two strategies, combined LONG/SHORT totals, shared price basis, stop race, manual freeze and lock
+PASS schedule validation, immutable consent, budget edit, position recovery
+PASS required immutable live parameters, usage and stop for both legs, restart and exit
+PASS all 236 allowed, no sentinel at venue, target binding, foreign exposure, symbol-scoped fill IDs and restart across 4 markets
+PASS activation capital, exact net PnL, lock, foreign cash isolation, funding and retries
+PASS hedge LONG and SHORT, explicit quantity, market and stop exits, no one-way fallback
+PASS live controlled activation, fresh exposure, revocation, manual handover, projection
+PASS live rank, HK session and stale snapshot guard
+PASS WAL source, read-only public subset, atomic publication and failed-feed preservation
+PASS trading days 30 to 90, sample and score gates, side, no promotion, day/slot consistency
+PASS custom Beijing weekdays, four markets, leveraged flag, time, side and no promotion
+PASS 236 ranking, four sessions, long/short, weekend, holiday, ties, penalties, marker and allowlist
+PASS bounded -4131 retries, active guard, exact residuals, restart, lost receipts and sibling isolation
+PASS exact local quotes, merged leg funding, split rounding, opposite payments and refusal cases
+PASS two strategies, combined LONG/SHORT totals, shared price basis, stop race, manual freeze and lock
+PASS schedule validation, immutable consent, budget edit, position recovery
+PASS required immutable live parameters, usage and stop for both legs, restart and exit
+PASS activation capital, exact net PnL, lock, foreign cash isolation, funding and retries
+PASS hedge LONG and SHORT, explicit quantity, market and stop exits, no one-way fallback
+PASS live controlled activation, fresh exposure, revocation, manual handover, projection
+PASS fixed schedule, HK session and stale snapshot guard
+PASS WAL source, read-only public subset, atomic publication and failed-feed preservation
+PASS 384 fixed slots, 3 round trips, 09:30-11:00 uninterrupted short, direction and closed days
+PASS 528 custom slots, day type, Beijing weekday, midnight, reversal and direction
+PASS activation parameters, expired calendar, stale/missing/malformed snapshots and invalid schedule
+PASS legacy demo -4131 cooldown, restart, missing receipt, retained close-all stop and residual-only exits
+PASS controlled demo -4131 cooldown, restart, missing receipt, retained close-all stop and residual-only exits
+PASS selected QuantPulse offline regression suites
+PASS rotation demo market snapshot, crash + recovery, replacement, wrong packet rejection, permissions
+PASS rotation live market snapshot, crash + recovery, replacement, wrong packet rejection, permissions
+PASS zhipu live market snapshot, crash + recovery, replacement, wrong packet rejection, permissions

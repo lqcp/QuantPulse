@@ -1,0 +1,30 @@
+{
+  "abi": 1,
+  "engine_id": "ZHIPUUSDT",
+  "strategy_id": "zhipu",
+  "name": "\u57fa\u51c6\u7b56\u7565 \u00b7 \u667a\u8c31\u5b9e\u76d8",
+  "version": "zhipu-fixed-20261222-v1",
+  "schedule": "zhipu-fixed-20261222-v1",
+  "limits": {
+    "days": [
+      60,
+      60
+    ],
+    "stop": [
+      1,
+      100
+    ],
+    "samples": [
+      1,
+      1
+    ],
+    "score": [
+      0,
+      0
+    ],
+    "usage": [
+      1,
+      100
+    ]
+  }
+}

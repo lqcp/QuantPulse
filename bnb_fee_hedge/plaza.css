@@ -31,3 +31,12 @@
 .qp-bnb-id small{font-size:12px;color:var(--mut);display:block;margin-top:5px}
 .qp-bnb-icon{border-radius:50%;width:34px;height:34px;display:grid;place-items:center;background:#f4c236;color:#191815;font-size:19px;font-weight:800;flex-shrink:0}
 @media(max-width:390px){#qp-bnb .viz-grid{grid-template-columns:1fr}.qp-bnb-id strong{font-size:14px}.qp-bnb-icon{display:none}}
+#qp-bnb .qb-status{padding:10px 14px 14px;border-radius:14px;background:var(--lift);line-height:1.55;overflow-wrap:anywhere}
+#qp-bnb .qb-status strong{font-size:15px;font-weight:650}
+#qp-bnb [data-b=refresh]{min-height:38px;padding:6px 0 6px 8px;font-size:13px;color:#165bc8}
+#qp-bnb [data-b=position]{margin-top:8px;font-weight:600}
+#qp-bnb [data-b=risk]{color:var(--mut);font-size:13px;line-height:1.6}
+#qp-bnb [data-b=command] button{width:100%;min-height:46px;background:var(--ink);color:#fff;margin-top:10px;border-radius:24px;font-weight:600;font-size:15px}
+#qp-bnb [data-b=command] [data-b=stop]{background:white;color:#ae2738;border:1px solid currentColor}
+#qp-bnb button:disabled{opacity:.42}
+#qp-bnb [data-b=risk].qb-warning{color:#923c08;background:#fff6e2;border-radius:10px;padding:10px 12px}

@@ -1,4 +1,4 @@
-"""BNB 手续费对冲策略. Offline and paper only; no account or trading client.
+"""BNB 手续费对冲策略预算模型与固定价格模拟。实盘执行由 runner.py 和 exchange.py 负责。
 Each book has one immutable allocation. Only recorded fees can trigger refills.
 No hidden transfers from a parent balance. Exact money values use Decimal.
 """

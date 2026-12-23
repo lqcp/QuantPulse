@@ -157,12 +157,20 @@ final class Control {
     private Command unlocking;
     private boolean unlocked;
     private Command pending;
+    private Bnb bnb;
+    private final Runnable bnbTimeout = () -> {
+        if (bnb == null) return;
+        cancelWork();
+        close();
+        finishBnb("error", "");
+    };
     private final Runnable poll = () -> exchange(null);
     private final Runnable timeout = this::timedOut;
 
     private void timedOut() {
         if (pending == null || !host.controlCurrent(epoch)) return;
         cancelWork();
+        finishBnb("error", "");
         publish("pending", null);
         if (panel != null) notice("尚未确认操作结果。请求可能已生效，请先刷新状态，避免重复操作。");
     }
@@ -180,7 +188,7 @@ final class Control {
     }
 
     void request(long session, String mode, String id, boolean open) {
-        if (host.isDestroyed() || host.isFinishing() || unlocking != null) return;
+        if (host.isDestroyed() || host.isFinishing() || unlocking != null || bnb != null) return;
         if (epoch != session) reset();
         epoch = session;
         env = mode;
@@ -195,7 +203,7 @@ final class Control {
 
     void openPlan(long session, String mode, String id, String json) {
         if (!"live".equals(mode) || !host.controlCurrent(session) || host.isDestroyed()
-                || host.isFinishing() || unlocking != null || panel != null || (busy && !readingStatus)) return;
+                || host.isFinishing() || unlocking != null || bnb != null || panel != null || (busy && !readingStatus)) return;
         if (epoch != session) reset();
         epoch = session;
         env = mode;
@@ -215,6 +223,7 @@ final class Control {
     // Only validated scalar fields are re-encoded for the page. Never forward the response body.
     private static final class State {
         final String lastId, result, available, cap;
+        final Object bnbLive, bnbPaper;
         final long asOf;
         final boolean liveBound, liveRunning, paperRunning, busy, ready;
 
@@ -234,6 +243,8 @@ final class Control {
             liveRunning = flag(d, "liveRunning");
             paperRunning = flag(d, "paperRunning");
             busy = flag(d, "busy");
+            bnbPaper = d.opt("bnbPaper");
+            bnbLive = d.opt("bnbLive");
         }
 
         private static String field(JSONObject d, String k, String pattern) throws IOException {
@@ -260,6 +271,107 @@ final class Control {
                     + "\",\"result\":\"" + result + "\",\"available\":\"" + available
                     + "\",\"cap\":\"" + cap + "\"}";
         }
+    }
+
+    static boolean validBnb(String action, String cap, String rounds) {
+        if (cap == null || rounds == null) return false;
+        if ("stop".equals(action)) return cap.isEmpty() && rounds.isEmpty();
+        return "start".equals(action) && cap.length() <= 11
+                && cap.matches("(?:0|[1-9][0-9]{0,7})(?:[.][0-9]{1,2})?")
+                && new BigDecimal(cap).signum() > 0 && rounds.matches("[1-9]|[1-3][0-9]|4[0-8]");
+    }
+
+    private static final class Bnb {
+        final String action, cap, rounds;
+        final long seq, until;
+        Bnb(long seq, String action, String cap, String rounds) {
+            this.seq = seq; this.action = action; this.cap = cap; this.rounds = rounds;
+            until = SystemClock.elapsedRealtime() + ("status".equals(action) ? 15000 : 90000);
+        }
+    }
+
+    void bnb(long session, String mode, String id, long seq, String action, String cap, String rounds) {
+        if (epoch != session) reset();
+        if (unlocking != null || panel != null || bnb != null || (busy && !readingStatus)) {
+            host.bnbResult(session, seq, mode, "error", "");
+            return;
+        }
+        epoch = session; env = mode; nonce = id;
+        bnb = new Bnb(seq, action, cap, rounds);
+        main.postDelayed(bnbTimeout, bnb.until - SystemClock.elapsedRealtime());
+        if (!busy) {
+            busy = readingStatus = true;
+            exchange(null);
+        }
+    }
+
+    private void finishBnb(String status, String data) {
+        if (bnb == null) return;
+        main.removeCallbacks(bnbTimeout);
+        Bnb req = bnb;
+        bnb = null;
+        host.bnbResult(epoch, req.seq, env, status, data);
+    }
+
+    private void receiveBnb(State s, boolean completed) {
+        final Bnb req = bnb;
+        try {
+            if (s == null || !s.fresh() || SystemClock.elapsedRealtime() >= req.until) throw new IOException();
+            Object raw = live() ? s.bnbLive : s.bnbPaper;
+            if (!(raw instanceof String) || ((String) raw).length() > 450) throw new IOException();
+            JSONObject data = new JSONObject((String)raw);
+            if (!env.equals(data.opt("mode"))) throw new IOException();
+            String phase = State.field(data, "state", "stopped|running|blocked|pending|paused");
+            boolean active = State.flag(data, "active");
+            boolean ready = State.flag(data, "ready") && !s.busy && s.ready && (!live() || s.liveBound);
+            String amount = "(?:0|[1-9][0-9]{0,15})(?:[.][0-9]{1,8})?";
+            String budget = State.field(data, "budget", amount);
+            Object rounds = data.opt("rounds");
+            if (!(rounds instanceof Integer || rounds instanceof Long)
+                    || ((Number)rounds).longValue() < 0 || ((Number)rounds).longValue() > 48) throw new IOException();
+            String safe = new JSONObject().put("mode", env).put("active", active).put("ready", ready)
+                    .put("state", phase).put("budget", budget).put("rounds", rounds)
+                    .put("remaining", State.field(data, "remaining", amount))
+                    .put("quantity", State.field(data, "quantity", amount))
+                    .put("reason", State.field(data, "reason", "[一-龥A-Za-z0-9，。、：！；（）% ·_/+()-]{0,100}"))
+                    .toString();
+            if (completed || "status".equals(req.action)) {
+                finishBnb("ok", safe);
+                return;
+            }
+            boolean start = "start".equals(req.action);
+            if (s.busy || (start ? (!ready || active || !"stopped".equals(phase))
+                    : !(active || (new BigDecimal(budget).signum() > 0
+                    && phase.matches("pending|paused|blocked"))))) throw new IOException();
+            confirmBnb(s, req, start);
+        } catch (Exception invalid) {
+            finishBnb("error", "");
+        }
+    }
+
+    private void confirmBnb(State s, Bnb req, boolean start) {
+        Panel p = new Panel((live() ? "实盘" : "模拟盘") + " · BNB 手续费对冲", live());
+        p.bnbReview = true;
+        if (start) {
+            p.text("总预算 " + req.cap + " USDT · " + req.rounds + " 轮", INK);
+            p.text(live() ? "将使用真实资金买入 BNB 并开空合约，可能发生资金费、滑点和强平损失。仅使用专用 BNB，账户内其他交易也会消耗这些 BNB。"
+                    : "仅模拟对冲，不动用真实资金。", live() ? RED : MUTED);
+        } else p.text("停止后保留已有仓位和挂单，停止自动补币与风险管理。请自行处理。", RED);
+        String phrase = start ? "BNB专用并接受全账户扣费" : "停止BNB对冲";
+        boolean protect = live();
+        if (protect && start) p.text("请输入“" + phrase + "”确认。", RED);
+        EditText typed = !protect ? null : start
+                ? p.input(phrase, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
+                : fallback(p, phrase);
+        TextView error = p.text("", RED);
+        p.button(start ? "确认启动对冲" : "确认停止对冲", protect || !start ? RED : INK, () -> {
+            if (bnb != req || !confirmed(typed, phrase, error)) return;
+            KeyguardManager lock = host.getSystemService(KeyguardManager.class);
+            prepare(s, "bnb_" + req.action, req.cap, null, null,
+                    protect && (typed == null || lock == null || lock.isDeviceSecure()));
+        });
+        p.button("取消", MUTED, () -> { close(); finishBnb("cancelled", ""); });
+        p.show();
     }
 
     private void publish(String status, State state) {
@@ -364,6 +476,7 @@ final class Control {
     private void received(String status, State s) {
         readingStatus = false;
         String note = "";
+        boolean completed = pending != null;
         if (pending != null) {
             if (s != null && pending.id.equals(s.lastId) && !"idle".equals(s.result)) {
                 note = "ok".equals(s.result) ? pending.success() : reason(s.result);
@@ -378,6 +491,23 @@ final class Control {
         }
         busy = false;
         publish("busy".equals(status) ? "pending" : status, s);
+        if (bnb != null) {
+            if (completed) {
+                boolean visible = panel != null;
+                close();
+                if (s == null || !"ok".equals(s.result)) finishBnb("error", "");
+                else receiveBnb(s, true);
+                if (visible) {
+                    Panel result = new Panel(title() + " · BNB 对冲", live());
+                    result.text(note.isEmpty() ? "尚未核实结果，请刷新对冲状态。" : note,
+                            s != null && "ok".equals(s.result) ? INK : RED);
+                    result.button("关闭", INK, this::close);
+                    result.show();
+                }
+            } else if ("unauthorized".equals(status)) finishBnb("unauthorized", "");
+            else receiveBnb(s, false);
+            return;
+        }
         if (panel == null) return;
         if (s != null && panel.proposal != null && live()) {
             if (s.liveBound && valid(s, "start")) review(s, panel.proposal);
@@ -391,6 +521,7 @@ final class Control {
 
     private final class Panel {
         Plan proposal;
+        boolean bnbReview;
         final LinearLayout content = new LinearLayout(host);
         final ArrayList<EditText> fields = new ArrayList<>();
         final AlertDialog dialog;
@@ -408,7 +539,10 @@ final class Control {
             dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             dialog.setOnDismissListener(d -> {
                 wipe();
-                if (panel == this) panel = null;
+                if (panel == this) {
+                    panel = null;
+                    if (bnbReview) finishBnb("cancelled", "");
+                }
             });
         }
 
@@ -488,6 +622,7 @@ final class Control {
     }
 
     private void notice(String message) {
+        finishBnb("error", "");
         Panel p = new Panel(title(), false);
         p.text(message, RED);
         p.button("刷新状态", INK, this::refresh);
@@ -506,7 +641,7 @@ final class Control {
             p.text(s.liveBound ? "币安合约 API 已绑定" : "币安合约 API 尚未绑定", MUTED);
             if (s.liveBound) {
                 p.text("上次核验可用资金  " + s.available + " USDT", MUTED);
-                if (running) p.text("运行中策略净投入本金合计  " + s.cap + " USDT", INK);
+                if (running) p.text("智谱和轮选净投入本金合计（不含 BNB）  " + s.cap + " USDT", INK);
             }
         }
         if (s.busy) p.text("服务器正在处理请求，请稍后刷新。", MUTED);
@@ -663,7 +798,7 @@ final class Control {
         if (protect && !budget) describeParams(p, plan);
         if (!live() && !stop) p.text("启动时沿用服务器基准参数。广场中的回测调整不影响交易。", MUTED);
         if (stop) {
-            if (all) p.text("智谱专版与原版 236 合约轮选将全部停止。模拟盘保持原状。", RED);
+            if (all) p.text("智谱专版、原版 236 合约轮选和 BNB 手续费对冲将全部停止。已有仓位保留。模拟盘保持原状。", RED);
             else if (live()) p.text("只停止这套策略。另一套策略继续按原状态运行。", INK);
             p.text("服务器约每 10 秒检查指令。已发出的请求仍可能完成。已有仓位和挂单保留，已停策略不再止损或平仓。", RED);
             p.text(live() && !all ? "请核对遗留仓位。若与运行中的策略共仓，请勿手动操作同一合约。"
@@ -770,6 +905,8 @@ final class Control {
 
         String success() {
             switch (op) {
+                case "bnb_start": return "服务器已受理启动申请，请刷新对冲状态确认执行结果。";
+                case "bnb_stop": return "服务器已停止 BNB 对冲，已有仓位和挂单保留。";
                 case "start": return strategy == null ? "服务器已确认启动。" : "服务器已确认启动" + strategy.name + "。";
                 case "stop": return (strategy == null ? "服务器已停止策略。" : "已停止" + strategy.name + "。")
                         + "已有仓位和挂单已保留。";
@@ -779,7 +916,7 @@ final class Control {
         }
     }
 
-    private Command encrypt(State s, String mode, String op, String cap, Plan plan, Credentials inputs)
+    private Command encrypt(State s, String mode, String op, String cap, Plan plan, Credentials inputs, Bnb req)
             throws Exception {
         boolean real = "live".equals(mode), start = "start".equals(op), budget = "budget".equals(op);
         boolean bind = "bind".equals(op);
@@ -787,9 +924,13 @@ final class Control {
         boolean targetedStop = real && "stop".equals(op) && plan != null;
         // Fail closed. No legacy live command may omit scope or default to a symbol.
         if (!real && !"paper".equals(mode)) throw new GeneralSecurityException();
-        if (!(start || "stop".equals(op) || (real && (budget || bind)))) throw new GeneralSecurityException();
         if (bind != (inputs != null)) throw new GeneralSecurityException();
-        if (funds) {
+        if (req != null) {
+            if (!op.equals("bnb_" + req.action) || !validBnb(req.action, cap, req.rounds)
+                    || !req.cap.equals(cap) || plan != null || !s.fresh() || s.busy
+                    || SystemClock.elapsedRealtime() >= req.until) throw new GeneralSecurityException();
+        } else if (!(start || "stop".equals(op) || (real && (budget || bind)))) throw new GeneralSecurityException();
+        else if (funds) {
             if (plan == null || start != (plan.params != null) || !s.liveBound || (budget && !s.liveRunning)
                     || !cap.matches(AMOUNT) || new BigDecimal(cap).signum() <= 0) throw new GeneralSecurityException();
         } else if (!cap.isEmpty() || (plan != null && (!targetedStop || plan.params != null))) {
@@ -809,6 +950,11 @@ final class Control {
                     + ",\"op\":\"" + op + "\",\"env\":\"" + mode + "\",\"proof\":\""));
             clear.put(device).put(ascii("\",\"ip\":\"" + IP + "\""));
             if (inputs != null) inputs.append(clear);
+            if (req != null) {
+                clear.put(ascii(",\"strategy\":\"bnb_fee_hedge\""));
+                if ("start".equals(req.action)) clear.put(ascii(",\"cap\":\"" + cap
+                        + "\",\"rounds\":" + req.rounds + ",\"dedicated\":true"));
+            }
             if (funds || targetedStop) clear.put(ascii(",\"strategy\":\"" + plan.strategy.id + "\""));
             if (funds) clear.put(ascii(",\"isolated\":true,\"hedge\":true,\"cap\":\"" + cap + "\""));
             if (funds && start) clear.put(ascii(",\"params\":" + plan.params.json()));
@@ -831,7 +977,9 @@ final class Control {
     }
 
     private void prepare(State s, String op, String cap, Plan plan, Credentials inputs, boolean requireUnlock) {
-        if (busy || !valid(s, op) || !host.controlCurrent(epoch)) {
+        final Bnb req = bnb;
+        if (busy || !(req != null && "bnb_stop".equals(op) ? s.fresh() && !s.busy : valid(s, op))
+                || !host.controlCurrent(epoch)) {
             if (inputs != null) inputs.clear();
             notice("状态已改变，请刷新后重新确认。");
             return;
@@ -844,7 +992,7 @@ final class Control {
         worker.execute(() -> {
             Command built = null;
             try {
-                if (active(job, session)) built = encrypt(s, mode, op, cap, plan, inputs);
+                if (active(job, session)) built = encrypt(s, mode, op, cap, plan, inputs, req);
             } catch (Exception ignored) {
                 // No provider, network or server error text is reflected to the user.
             } finally {
@@ -870,7 +1018,9 @@ final class Control {
         close();
         try {
             KeyguardManager lock = host.getSystemService(KeyguardManager.class);
-            String description = command.strategy == null ? "确认绑定实盘 API"
+            String description = command.op.startsWith("bnb_")
+                    ? "实盘 · BNB 手续费对冲 · " + ("bnb_start".equals(command.op) ? "启动" : "停止")
+                    : command.strategy == null ? "确认绑定实盘 API"
                     : "实盘 · " + command.strategy.name + ("start".equals(command.op) ? " · 启动策略" : " · 调整本金");
             Intent intent = lock.createConfirmDeviceCredentialIntent("验证身份", description);
             if (intent != null) {
@@ -898,6 +1048,7 @@ final class Control {
         if (!host.controlCurrent(epoch)) { reset(); return; }
         if (!unlocked) {
             busy = false;
+            finishBnb("cancelled", "");
             notice("已取消身份验证，操作未发送。");
         } else {
             submit(command);
@@ -906,7 +1057,8 @@ final class Control {
     }
 
     private void submit(Command command) {
-        if (!command.valid()) {
+        if (!command.valid() || (command.op.startsWith("bnb_")
+                && (bnb == null || SystemClock.elapsedRealtime() >= bnb.until))) {
             busy = false;
             notice("确认已超时，操作未发送。请刷新后重试。");
             return;
@@ -931,13 +1083,17 @@ final class Control {
     }
 
     void pause() {
+        if (unlocking == null) {
+            bnb = null;
+            main.removeCallbacks(bnbTimeout);
+        }
         close();
         cancelWork();
     }
 
     void reset() {
-        pause();
         unlocking = null;
+        pause();
         unlocked = false;
     }
 
