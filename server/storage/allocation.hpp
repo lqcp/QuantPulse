@@ -166,7 +166,7 @@ struct Settlement {
     }
     Flow peerHistory()const{
         Flow result;
-        if(symbol!="ZHIPUUSDT")return result; // Only symbol shared by these two engines.
+        if(!hh_share::sharedInstrument(symbol))return result;
 #ifdef QP_PG
         qp_ledger::Peer snapshot;
         const J peer=snapshot.state();
@@ -209,7 +209,8 @@ struct Settlement {
             const auto orderId=rows.integer(i,0),tid=rows.integer(i,1);
             const J r=qp_ledger::document(rows,i,2);
 #else
-        auto rows=query("SELECT oid,tid,data FROM fills WHERE symbol='ZHIPUUSDT'");
+        auto rows=query("SELECT oid,tid,data FROM fills WHERE symbol=?");
+        check(sqlite3_bind_text(rows.get(),1,symbol.c_str(),-1,SQLITE_TRANSIENT)==SQLITE_OK,"FUNDING_SYMBOL");
         while((status=sqlite3_step(rows.get()))==SQLITE_ROW){
             const auto orderId=sqlite3_column_int64(rows.get(),0),tid=sqlite3_column_int64(rows.get(),1);
             const J r=parse(rows.get(),2);

@@ -15,6 +15,7 @@ inline bool resuming(const J& state,const Run& run) {
     const J& previous=state["activation"];
     if(previous.is_null() || previous["id"].str("")!=run.id)return false;
     check(previous["issuedAt"].i()==run.issuedAt,"RUN_REUSED");
+    check(run.bound(previous),"RUN_PLUGIN_CHANGED");
 #ifdef HH_LIVE
     check(Params::from(previous["params"])==run.params,"RUN_PARAMS_CHANGED");
     for(const auto* name:{"pos","pending"}){
@@ -40,11 +41,14 @@ inline bool resuming(const J& state,const Run& run) {
 #endif
     return true;
 }
-inline void freshActivation(Book& book,const Risk::Batch& data,long long now) {
+inline void freshActivation(Book& book,const Risk::Batch& data,long long now,const string& legacy={}) {
     auto& s=book.state;
     const auto run=current();
     check(now>=run.issuedAt-5 && now-run.issuedAt<=120,"RUN_EXPIRED");
     check(!resuming(s,run),"RUN_DUPLICATE");
+    // A venue snapshot showing no position cannot prove a timed-out POST
+    // failed. Only reconciliation of the original intent can clear pending.
+    check(s["pending"].is_null(),"PREVIOUS_INTENT_UNRESOLVED");
 #ifdef HH_LIVE
     const auto money=Risk::funds(data,FUNDS_SYMBOL);
 #else
@@ -60,7 +64,7 @@ inline void freshActivation(Book& book,const Risk::Batch& data,long long now) {
         (void)Risk::funds(data,row["symbol"].str());
     }
 #endif
-    check(s["done"].i()<=now/BAR*BAR,"LEDGER_CLOCK");
+    check(s["done"].i()<=now,"LEDGER_CLOCK");
     // A stop hands control over to the user. Never try to settle an old
     // intent by submitting another order or cancel its old protective stop.
     J history=J::object();
@@ -76,25 +80,59 @@ inline void freshActivation(Book& book,const Risk::Batch& data,long long now) {
     s["wallet"]=fmt(money.first);
     if(s["initial"].num(0)==0)s["initial"]=s["wallet"];
     s["activation"]=J::object({{"id",run.id},{"issuedAt",run.issuedAt}});
+    if(!legacy.empty()){
+        check(run.plugin.is_null() && legacy.size()==64 &&
+              legacy.find_first_not_of("0123456789abcdef")==string::npos,"LEGACY_RELEASE");
+        s["activation"]["legacyRelease"]=legacy;
+    }
+    if(!run.plugin.is_null()){
+        s["activation"]["plugin"]=run.plugin;
+        s["done"]=now/run.cadence()*run.cadence();
+        s["slot_status"]="INACTIVE";s["reason"]="WAIT_NEXT_SLOT";
+    }
 #ifdef HH_LIVE
     s["activation"]["params"]=run.params.json();
     s["allocationPnl"]="0";
-    s["done"]=now/BAR*BAR; // start at the first full slot after activation
+    s["done"]=now/run.cadence()*run.cadence(); // start at the first full slot after activation
     s["slot_status"]="INACTIVE";s["reason"]="WAIT_NEXT_SLOT";
 #endif
     check(running(),"RUN_REVOKED");
     book.save("ACTIVATE",J::object({{"activation",s["activation"]},{"previous",history}}));
 }
-inline void activate(Book& book,const string& path) {
+// ABI 1 predates the signed package field. Pin the installed executable
+// on first activation (including the first migration of a legacy ledger).
+inline void pinLegacy(Book& book,const string& digest) {
+    auto& activation=book.state["activation"];
+    check(active.plugin.is_null() && activation["id"].str()==active.id &&
+          digest.size()==64 && digest.find_first_not_of("0123456789abcdef")==string::npos,"LEGACY_RELEASE");
+    if(activation.contains("legacyRelease")){
+        check(activation["legacyRelease"].str()==digest,"RUN_PLUGIN_CHANGED");
+        return;
+    }
+    check(running(),"RUN_REVOKED");
+    activation["legacyRelease"]=digest;
+    book.save("LEGACY_RELEASE",digest);
+}
+// A restart may recover only the exact session's existing claims when
+// its worker is missing. It may never grant that session to a new package.
+inline bool guardOnly(const J& state,const Run& run){
+    return resuming(state,run) && (state["pos"].is_object() ||
+           state["pending"].is_object() || !state["cleanup"].is_null());
+}
+inline void activate(Book& book,const string& path,const J& plugin=J(),const string& legacy={}) {
 #ifdef HH_LIVE
     hh_share::Lock sharedLock;
 #endif
     active=readRun();
-    if(resuming(book.state,active))return; // crash recovery for this approval only
+    check(active.plugin.dump()==plugin.dump(),"RUN_PLUGIN_CHANGED");
+    if(resuming(book.state,active)){
+        if(active.plugin.is_null())pinLegacy(book,legacy);
+        return;
+    }
     check(now_s()-active.issuedAt<=120,"RUN_EXPIRED");
     Risk preflight(path);
     const auto data=preflight.account();
-    freshActivation(book,data,now_s());
+    freshActivation(book,data,now_s(),legacy);
 }
 } // namespace hh_control
 #endif

@@ -53,6 +53,25 @@ final class ControlExercise extends Exercise {
   private static final String MIN="{\"days\":60,\"stop\":1,\"samples\":1,\"score\":0,\"usage\":1,\"side\":\"both\"}";
   private static final String MAX="{\"days\":90,\"stop\":100,\"samples\":90,\"score\":50,\"usage\":100,\"side\":\"both\"}";
   private static volatile String expectedParams="";
+  private static final String PLUGIN_ID="sample_"+"x".repeat(41);
+  private static final String DIGEST="0123456789abcdef".repeat(4),PAPER_DIGEST="a".repeat(64);
+  private static final String PLUGIN_LABEL="测试插件 · rotate236",START_PLUGIN="启动插件 · "+PLUGIN_LABEL;
+  private static final String RISK="{\"stop\":100,\"usage\":100}";
+  private static volatile String catalog="",expectedDigest="";
+  private static volatile boolean stopRoute;
+  private static String plugin(String mode,String route){
+    boolean active=mode.equals("paper")?paper:principals.containsKey(route);
+    return new JSONObject().put("env",mode).put("strategyRoute",route).put("name","测试插件")
+        .put("strategyId",PLUGIN_ID).put("strategyVersion","2.7.1").put("strategyAbi",2)
+        .put("strategyCadenceSec",60).put("running",active).put("entryAuthorized",active)
+        .put("strategyState",active?"READY":"UNKNOWN")
+        .put("pluginDigest",mode.equals("paper")?PAPER_DIGEST:DIGEST).toString();
+  }
+  private static String extensions(){
+    if(catalog.equals("single"))return ",\"plugins\":["+plugin("live","zhipu")+"],\"blockedRoutes\":[\"live/rotate236\"]";
+    if(catalog.equals("v2"))return ",\"plugins\":["+plugin("paper","rotate236")+","+plugin("live","rotate236")+"]";
+    return catalog;
+  }
   private static volatile boolean bound,running,paper,busy;
   private static volatile boolean mismatch,ready=true;
   private static volatile String echoed="",serverIP=IP;
@@ -77,12 +96,13 @@ final class ControlExercise extends Exercise {
   }
   private static String status(){
     // Unknown server fields and raw messages are deliberately hostile to pass-through.
-    return new JSONObject().put("ip",serverIP).put("asOf",now()+asOfOffset).put("liveBound",bound)
+    String data=new JSONObject().put("ip",serverIP).put("asOf",now()+asOfOffset).put("liveBound",bound)
         .put("liveRunning",running).put("paperRunning",paper).put("busy",busy)
         .put("bnbPaper",hedge("paper",bnbPaper)).put("bnbLive",hedge("live",bnbLive))
         .put("lastId",lastId).put("result",outcome).put("strategy","UNTRUSTED_SCOPE")
         .put("available",bound?"75.25":"0").put("cap",cap).put("ready",ready)
         .put("key",KEY).put("secret",SECRET).put("message","UNTRUSTED_NOTE").toString();
+    return data.substring(0,data.length()-1)+extensions()+"}";
   }
 
   static final class Transport extends Offline {
@@ -133,7 +153,20 @@ final class ControlExercise extends Exercise {
         assert expected.equals(env+"/"+op) : "unexpected or repeated control action";
         assert !inner.has("key")&&!inner.has("secret")||op.equals("bind");
         boolean funds=env.equals("live")&&(op.equals("start")||op.equals("budget"));
-        if(funds&&op.equals("start")){
+        boolean plugin=!expectedDigest.isEmpty();
+        if(plugin){
+          assert ("start".equals(op)||"budget".equals(op))&&PLUGIN_ID.equals(inner.getString("strategy"));
+          assert expectedDigest.equals(inner.getString("plugin"))&&!inner.has("params")&&!inner.has("schedule");
+          if(funds){
+            assert expectedStrategy.equals(inner.getString("route"));
+            if("start".equals(op))assert RISK.equals(inner.optJSONObject("risk").toString())&&inner.length()==13;
+            else assert !inner.has("risk")&&inner.length()==12;
+          }else assert env.equals("paper")&&!inner.has("route")&&!inner.has("risk")&&inner.length()==8;
+          expectedDigest="";
+        }else{
+          assert !inner.has("risk")&&!inner.has("plugin")&&stopRoute==inner.has("route");
+        }
+        if(funds&&op.equals("start")&&!plugin){
           assert !expectedParams.isEmpty()&&expectedParams.equals(inner.optJSONObject("params").toString());
           if (expectedStrategy.equals("zhipu")) {
             assert "zhipu-fixed-20261222-v1".equals(inner.getString("schedule"));
@@ -151,14 +184,17 @@ final class ControlExercise extends Exercise {
           }else assert !inner.has("cap")&&!inner.has("dedicated")&&!inner.has("rounds");
         }else if(funds){
           assert Set.of("zhipu","rotate236").contains(expectedStrategy);
-          assert expectedStrategy.equals(inner.getString("strategy"));
+          if(!plugin)assert expectedStrategy.equals(inner.getString("strategy"));
           assert Boolean.TRUE.equals(inner.opt("isolated")) && Boolean.TRUE.equals(inner.opt("hedge"));
           assert !expectedCap.isEmpty() && expectedCap.equals(inner.getString("cap"));
         }else{
           assert !inner.has("cap") && !inner.has("isolated") && !inner.has("hedge");
           if(env.equals("live")&&op.equals("stop")&&!expectedStrategy.isEmpty()){
-            assert expectedStrategy.equals(inner.getString("strategy"));
-          }else assert !inner.has("strategy");
+            if(stopRoute){
+              assert expectedStrategy.equals(inner.getString("route"))&&!inner.has("strategy")&&inner.length()==7;
+              stopRoute=false;
+            }else assert expectedStrategy.equals(inner.getString("strategy"));
+          }else if(!plugin)assert !inner.has("strategy");
         }
         outcome="ok";
         if(bnb){
@@ -297,7 +333,10 @@ final class ControlExercise extends Exercise {
     waitFor(()->activity.launched!=null);
     assert expected.isEmpty() : "action submitted before lock-screen confirmation";
     clean(String.valueOf(activity.launched.title)+activity.launched.description);
-    if(!expectedStrategy.isEmpty()){
+    if(!expectedDigest.isEmpty()){
+      assert String.valueOf(activity.launched.description).contains(DIGEST.substring(0,8));
+      assert String.valueOf(activity.launched.description).contains("2.7.1");
+    }else if(!expectedStrategy.isEmpty()){
       assert String.valueOf(activity.launched.description).contains(expectedStrategy.equals("zhipu")?ZHIPU:ROTATE);
     }
     activity.onPause();
@@ -325,6 +364,7 @@ final class ControlExercise extends Exercise {
     for(String script:view.scripts){
       clean(script);
       assert !script.contains("UNTRUSTED_NOTE");
+      assert !script.contains(PLUGIN_ID)&&!script.contains(PAPER_DIGEST)&&!script.contains(DIGEST);
       assert !script.contains("UNTRUSTED_SCOPE")&&!script.contains("\\\"strategy\\\":");
       assert !script.contains(IP)&&!script.contains("\\\"ip\\\":");
     }
@@ -601,6 +641,124 @@ final class ControlExercise extends Exercise {
     }
     System.out.println("Mock BNB: validation, fresh state, mode isolation, exclusive budget confirmation, device unlock, encrypted start/stop, replay guard PASS");
   }
+  private static void pluginFunds(boolean start,String route,boolean cancel)throws Exception{
+    String label="测试插件 · "+route,button=start?"确认启动":"确认调整";
+    String initial=start?"启动插件 · "+label:"调整单个策略本金";
+    int before=submitted;
+    open(initial);
+    tap(initial);
+    if(!start)tap(label);
+    assert inputs().size()==(start?3:1);
+    assert text().contains(DIGEST)&&text().contains(PLUGIN_ID)&&text().contains("2.7.1");
+    assert !text().contains("每半小时")&&!text().contains("第一名");
+    assert (AlertDialog.showing.window.flags&WindowManager.LayoutParams.FLAG_SECURE)!=0;
+    String cap=start?"99999999.99999999":"3.00000001";
+    inputs().get(0).setText(cap);
+    if(start){
+      for(int i=1;i<=2;i++){
+        inputs().get(3-i).setText("100");
+        for(String wrong:new String[]{"","0","101","1.0","01","-1"}){
+          inputs().get(i).setText(wrong);
+          tap("下一步");
+          assert inputs().size()==3&&text().contains("均须")&&submitted==before;
+        }
+        inputs().get(i).setText("100");
+      }
+    }
+    tap("下一步");
+    assert inputs().size()==1&&text().contains(DIGEST)&&text().contains(PLUGIN_ID)&&text().contains(cap);
+    assert start?text().contains("止损 10.0%")&&text().contains("资金使用比例 100%"):text().contains("保持不变");
+    assert !text().contains("下一个半小时")&&!text().contains("第一名");
+    for(String wrong:new String[]{"","启动"+ROTATE,"调整"+ZHIPU,"启动"+PLUGIN_ID+"-aaaaaaaa"}){
+      inputs().get(0).setText(wrong);
+      tap(button);
+      assert button(button)!=null&&submitted==before&&activity.launched==null;
+    }
+    inputs().get(0).setText((start?"启动":"调整")+PLUGIN_ID+"-"+DIGEST.substring(0,8));
+    KeyguardManager.secure=false;
+    tap(button);
+    assert text().contains("请先设置系统锁屏密码")&&submitted==before&&activity.launched==null;
+    KeyguardManager.secure=true;
+    expectedStrategy=route;
+    expectedDigest=DIGEST;
+    if(cancel){
+      tap(button);
+      unlock("");
+      assert submitted==before;
+      expectedStrategy=expectedDigest="";
+      close();
+      return;
+    }
+    expectedCap=cap;
+    complete(start?"live/start":"live/budget",button,true);
+    assert principals.get(route).equals(cap)&&text().contains("已授权开仓");
+  }
+
+  private static void pluginTests()throws Exception{
+    catalog="v2";
+    int before=submitted;
+    open(START_PLUGIN);
+    assert button("启动策略")==null&&text().contains(PAPER_DIGEST)&&!text().contains(DIGEST);
+    tap(START_PLUGIN);
+    assert text().contains("Demo")&&text().contains(PAPER_DIGEST)&&text().contains("2.5%");
+    assert inputs().isEmpty();
+    expectedDigest=PAPER_DIGEST;
+    complete("paper/start","确认启动",false);
+    assert paper&&!running;
+    catalog=",\"blockedRoutes\":[\"paper/rotate236\",\"live/zhipu\"]";
+    open("停止策略");tap("停止策略");
+    complete("paper/stop","立即停止",false);
+    assert !paper&&button("启动策略")==null&&button(START_PLUGIN)==null&&submitted==before+2;
+    close();
+    assert bridge.selectMode("live","120");
+    catalog="v2";
+    assert bridge.openPlan(proposal("rotate236",MAX));
+    waitFor(()->button(START_PLUGIN)!=null);
+    assert text().contains("旧卡片")&&button(REVIEW)==null&&button("启动"+ROTATE)==null;
+    assert text().contains(DIGEST)&&!text().contains(PAPER_DIGEST)&&button("启动"+ZHIPU)!=null;
+    pluginFunds(true,"rotate236",true);
+    pluginFunds(true,"rotate236",false);
+    pluginFunds(false,"rotate236",false);
+    String item=plugin("live","rotate236"),single=",\"plugins\":["+item+"]";
+    catalog=single+",\"exitReviewRoutes\":[\"live/rotate236\"]";
+    open("停止单个策略");
+    assert text().contains("已暂停自动重试")&&button("停止全部实盘策略")!=null;
+    for(String broken:new String[]{single.replace(DIGEST,"0".repeat(63)),single.replace(DIGEST,"F".repeat(64)),
+        single.replace("rotate236","unknown"),single.replace("测试插件","<unsafe>"),
+        single.replace(PLUGIN_ID,"New"),single.replace("2.7.1","malformed version"),
+        single.replace("strategyAbi\":2","strategyAbi\":1"),single.replace("CadenceSec\":60","CadenceSec\":0"),
+        single.replace("live","paper"),single.replace("READY","REVOKED"),",\"plugins\":["+item+","+item+"]",
+        ",\"plugins\":null",",\"blockedRoutes\":[\"live/rotate236\"]"+single}){
+      catalog=broken;
+      open("停止单个策略");
+      assert text().contains("插件信息不完整")&&button("调整单个策略本金")==null;
+      assert button(START_PLUGIN)==null&&button("停止全部实盘策略")!=null;
+      noLiveStart();
+      assert submitted==before+4;
+    }
+    // A malformed, stale catalog cannot impede emergency revocation.
+    ready=false;asOfOffset=-240;
+    open("停止单个策略");tap("停止单个策略");tap("交易通道 · rotate236");
+    expectedStrategy="rotate236";stopRoute=true;
+    complete("live/stop","仅停止该策略",false);
+    assert !running&&!stopRoute;
+    ready=true;asOfOffset=0;
+    catalog="single";
+    open("启动插件 · 测试插件 · zhipu");
+    noLiveStart();
+    assert text().contains("插件缺失或损坏");
+    pluginFunds(true,"zhipu",false);
+    catalog=",\"plugins\":["+plugin("live","zhipu")+"]";
+    open("停止单个策略");tap("停止单个策略");tap("测试插件 · zhipu");
+    assert text().contains(DIGEST)&&text().contains("已有仓位和挂单保留");
+    expectedStrategy="zhipu";stopRoute=true;
+    complete("live/stop","仅停止该策略",false);
+    assert !running&&!paper&&!stopRoute&&submitted==before+7;
+    catalog="";
+    close();
+    System.out.println("Mock ABI 2: status validation, route and digest binding, legacy proposal isolation, Demo, live risk, typed confirmation and device unlock, budget, stale and damaged plugin stops PASS");
+  }
+
   static void test()throws Exception{
     KeyPairGenerator gen=KeyPairGenerator.getInstance("RSA");
     gen.initialize(4096);
@@ -773,6 +931,7 @@ final class ControlExercise extends Exercise {
     complete("paper/stop","立即停止",false);
     assert !paper&&submitted==21;
     close();
+    pluginTests();
     bridge.forget();until(()->!SharedPreferences.exists);
     activity.onPause();activity.onDestroy();
     System.out.println("Mock native controls: IP only in binding form, secure input cleanup, lock confirmation, encrypted bind, concurrent Zhipu/236 live scopes, validated sliders, dual parameter review, individual budgets, duplicate refusal, paper isolation, isolated/hedge flags, targeted stop and emergency all, stable proof and callback sanitization PASS");

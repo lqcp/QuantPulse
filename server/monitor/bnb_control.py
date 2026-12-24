@@ -8,10 +8,20 @@ import subprocess
 import tempfile
 import time
 
-UNITS = {m: 'qp-bnb-'+m+'.service' for m in ('live','paper')}
+import strategy_registry as registry
+
+UNITS = {m: 'qp-bnb-'+m+'.service' for m in registry.BNB.session_modes}
+
+def installed(mode):
+    return (Path('/etc/systemd/system') / UNITS[mode]).is_file()
 
 def enabled():
-    return all((Path('/etc/systemd/system') / u).is_file() for u in UNITS.values())
+    return all(installed(mode) for mode in UNITS)
+
+def can_stop(directory, mode):
+    # A partially installed release can leave a running unit or durable
+    # request behind. Never depend on the other wallet or the strategy files.
+    return installed(mode) or os.path.lexists(request(directory, mode))
 
 def write(path, obj):
     raw = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode()
@@ -65,15 +75,25 @@ def reserved(directory):
     return Decimal(cmd['budget']) if cmd.get('active') else Decimal(0)
 
 def start(directory, mode, command):
+    if mode not in UNITS or command.get('env') != mode or command.get('dedicated') is not True:
+        raise ValueError('invalid session')
     path = request(directory, mode)
     if running(mode) or read(path).get('active'):
         raise RuntimeError('already active')
     old = read(ledger(directory, mode))
+    if old.get('session') == command['id']:
+        raise RuntimeError('replayed session')
     if mode == 'live' and old.get('_ledger', {}).get('pending'):
         raise RuntimeError('unreconciled transaction')
     state = dict(session=command['id'], mode=mode, state='pending', active=True,
+                 strategy=command['strategy'], strategyDigest=command['strategyDigest'],
                  budget=command['cap'], rounds=command['rounds'], dedicated=True,
-                 expires=min(int(time.time())+60, command['ts']+90))
+                 expires=min(int(time.time())+60, command['ts']+90, command['until']))
+    registered = registry.bnb_registration()
+    if not registered or not registered.matches(state):
+        raise ValueError('strategy changed')
+    if time.time() >= state['expires']:
+        raise ValueError('expired session')
     write(path, state)
     # A start timeout is ambiguous. Keep the reservation until explicit stop.
     unit(mode,'start')

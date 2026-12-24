@@ -1,11 +1,12 @@
 #pragma once
 // Fixed authorization boundaries. A worker may change decisions, never
 // its venue, ledger, allowed instruments or client order identifiers.
+inline constexpr char LIMITED_SYMBOL[]="ZHIPUUSDT";
 #ifdef QP_SINGLE
 #ifndef HH_LIVE
 #error Single instrument route is live-only
 #endif
-inline constexpr char TRADE_SYMBOL[]="ZHIPUUSDT";
+inline constexpr auto& TRADE_SYMBOL=LIMITED_SYMBOL;
 inline constexpr auto& STRATEGY_ID=TRADE_SYMBOL;
 inline constexpr char SLOT[]="zhipu";
 inline constexpr char CLIENT_PREFIX[]="hhL6";

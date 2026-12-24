@@ -56,7 +56,7 @@ inline bool target(const J& row,const string& symbol){
 struct PeerDB : qp_ledger::Peer {
     void checkEntry(const J& p){
         auto rows=db.query("SELECT data,tid FROM "+tables+
-            "fills WHERE symbol='ZHIPUUSDT' AND oid=$1 ORDER BY tid LIMIT 1001",{p["oid"].str()});
+            "fills WHERE symbol=$1 AND oid=$2 ORDER BY tid LIMIT 1001",{p["symbol"].str(),p["oid"].str()});
 #else
 struct PeerDB {
     sqlite3* db=nullptr;
@@ -86,8 +86,9 @@ struct PeerDB {
         }
     };
     void checkEntry(const J& p){
-        Query rows(db,"SELECT data,tid FROM fills WHERE symbol='ZHIPUUSDT' AND oid=? ORDER BY tid");
-        check(sqlite3_bind_int64(rows.q,1,p["oid"].i())==SQLITE_OK,"SIBLING_FILLS_BIND");
+        Query rows(db,"SELECT data,tid FROM fills WHERE symbol=? AND oid=? ORDER BY tid");
+        check(sqlite3_bind_text(rows.q,1,p["symbol"].str().c_str(),-1,SQLITE_TRANSIENT)==SQLITE_OK &&
+              sqlite3_bind_int64(rows.q,2,p["oid"].i())==SQLITE_OK,"SIBLING_FILLS_BIND");
 #endif
         Units total=0;
         long double quote=0;
@@ -102,7 +103,7 @@ struct PeerDB {
             const auto tid=sqlite3_column_int64(rows.q,1);
 #endif
             check(++count<=1000 && r["id"].is_integer() && r["id"].i()>0 && r["id"].i()==tid &&
-                  r["symbol"].str()=="ZHIPUUSDT" && r["orderId"].i()==p["oid"].i() &&
+                  r["symbol"].str()==p["symbol"].str() && r["orderId"].i()==p["oid"].i() &&
                   r["positionSide"].str()==p["positionSide"].str() && r["side"].str()==(p["side"].i()==1?"BUY":"SELL") &&
                   r["price"].num()>0 && r["time"].is_integer() && r["time"].i()>0 && r["qty"].is_string(),
                   "SIBLING_FILL_IDENTITY");
@@ -118,7 +119,7 @@ struct PeerDB {
 // partial exits, manual handovers and unknown stops forbid concurrent action.
 inline J sibling(const string& symbol){
     check(Lock::held(),"SHARED_LOCK_REQUIRED");
-    if(symbol!="ZHIPUUSDT")return J();
+    if(!sharedInstrument(symbol))return J();
 #ifdef QP_PG
     PeerDB db;
     const J s=db.state();
@@ -139,7 +140,7 @@ inline J sibling(const string& symbol){
     if(p.is_null() || !target(p,symbol))return J();
     const auto run=hh_control::readRun(true,peerRoot(),peerSymbol());
     const J& activation=s["activation"];
-    check(run.id==activation["id"].str() && run.issuedAt==activation["issuedAt"].i() &&
+    check(run.bound(activation) && run.id==activation["id"].str() && run.issuedAt==activation["issuedAt"].i() &&
           run.params==hh_control::Params::from(activation["params"],peerSymbol()) &&
           run.params==hh_control::Params::from(p["params"],peerSymbol()) && run.id==p["activationId"].str() &&
           p["target"].str()==symbol && p["side"].is_integer() && run.params.permits(p["side"].i()) &&
@@ -172,17 +173,20 @@ inline string identity(const J& p){
 }
 // The venue keeps a blended entry after one owner exits. Persist its observed
 // basis by immutable entry IDs while both legs are open, never by size alone.
-inline string markPath(int side){return sharedRoot()+"/ZHIPUUSDT-"+hh_funds::hedgeLeg(side)+".json";}
-inline J basis(int side){
-    const string path=markPath(side);
+inline string markPath(const string& symbol,int side){
+    check(sharedInstrument(symbol),"UNSHARED_BASIS");
+    return sharedRoot()+"/"+symbol+"-"+hh_funds::hedgeLeg(side)+".json";
+}
+inline J basis(const string& symbol,int side){
+    const string path=markPath(symbol,side);
     struct stat st{};
     if(lstat(path.c_str(),&st)!=0){check(errno==ENOENT,"SHARED_BASIS_MISSING");return J();}
     check(S_ISREG(st.st_mode)&&st.st_uid==geteuid()&&st.st_nlink==1&&!(st.st_mode&0022)&&
         st.st_size>0&&st.st_size<=2048,"SHARED_BASIS_UNSAFE");
     return readjson(path);
 }
-inline void saveBasis(int side,const J& record){
-    const string path=markPath(side),tmp=path+".next";
+inline void saveBasis(const string& symbol,int side,const J& record){
+    const string path=markPath(symbol,side),tmp=path+".next";
     const string raw=record.dump();
     check(::unlink(tmp.c_str())==0 || errno==ENOENT,"SHARED_BASIS_TEMP");
     int fd=open(tmp.c_str(),O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW|O_CLOEXEC,0600);
@@ -215,7 +219,7 @@ inline bool positions(const J& rows,const string& symbol,const J& own,const J& p
         if(actual!=side*add(a,b))return false;
         if(!actual)continue;
         if(found["marginAsset"].str()!="USDT" || !found["entryPrice"].is_string() || found["entryPrice"].num()<=0)return false;
-        const J merged=symbol=="ZHIPUUSDT"?basis(side):J();
+        const J merged=sharedInstrument(symbol)?basis(symbol,side):J();
         const char* self=rotationService()?"rotation":"zhipu";
         const char* other=rotationService()?"zhipu":"rotation";
         const bool knownMine=mine && merged.is_object() && merged[self].str()==identity(own);
@@ -229,7 +233,7 @@ inline bool positions(const J& rows,const string& symbol,const J& own,const J& p
                 const auto prior=knownPeer?merged["basis"].num():peer["entry"].num();
                 auto average=(a*own["entry"].num()+b*prior)/(a+b);
                 if(fabsl(average-found["entryPrice"].num())>2.1e-8L)return false;
-                saveBasis(side,J::object({{self,identity(own)},{other,identity(peer)},{"basis",actualPrice}}));
+                saveBasis(symbol,side,J::object({{self,identity(own)},{other,identity(peer)},{"basis",actualPrice}}));
             }
         }else{
             const auto& expected=(knownMine||knownPeer)?merged["basis"]:(mine?own["entry"]:peer["entry"]);

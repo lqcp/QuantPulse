@@ -2,16 +2,17 @@
 from copy import deepcopy
 from dataclasses import replace
 from decimal import Decimal as D
+from pathlib import Path
+import sys
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-if __package__:
-    from . import runner, exchange
-    from .hedge import Market, UNIT, money
-else:
-    import runner, exchange
-    from hedge import Market, UNIT, money
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from execution import bnb_session as session, bnb_exchange as exchange
+from market import bnb_public
+from strategy.bnb_fee_hedge import runner as policy
+from strategy.bnb_fee_hedge.hedge import Market, UNIT, money
 
 T=1798052287
 M=Market(*map(D,("452.8","453.09877893","452.71310575",".01",".01","5","2000",
@@ -105,12 +106,111 @@ class TickTests(unittest.TestCase):
     def run_tick(self,s=None,now=T,**kwargs):
         s=s or command()
         original=deepcopy(s)
-        result=runner.tick(s,self.b,self.b.marks.append,now=now,market=replace(M,asof=now),**kwargs)
+        result=session.tick(s,self.b,self.b.marks.append,policy=policy,now=now,
+                            market_provider=lambda: replace(M,asof=now),**kwargs)
         self.assertEqual(original,s)
         self.assertEqual(json.loads(json.dumps(result)),result)
         if result['active']:
             self.assertEqual(self.b.marks[-1],result)
         return result
+
+    def test_market_provider_runs_only_after_account_checks(self):
+        provider = Mock(side_effect=TimeoutError('private upstream details'))
+        def tick(state):
+            return session.tick(state, self.b, self.b.marks.append, now=T,
+                                policy=policy, market_provider=provider)
+        tick(dict(command(), active=False))
+        self.b.dedicated = False
+        self.assertEqual(tick(command())['reasonCode'], 'BNB_ISOLATION_REQUIRED')
+        provider.assert_not_called()
+        self.b.dedicated = True
+        r = tick(command())
+        provider.assert_called_once_with()
+        self.assertEqual((r['state'], r['reasonCode']), ('paused', 'UNAVAILABLE'))
+        self.assertNotIn('private upstream details', json.dumps(r))
+        self.assertEqual(self.b.marks[-1], r)
+        self.assertFalse(self.b.posts)
+
+    def test_failed_market_fetch_preserves_outstanding_intent(self):
+        self.b.status = 'PROCESS'
+        r = self.run_tick()
+        self.assertEqual(r['reasonCode'], 'WAIT_CONVERT')
+        end = session.tick(r, self.b, self.b.marks.append, now=T+1, policy=policy,
+                           market_provider=Mock(side_effect=TimeoutError))
+        self.assertEqual((end['state'], end['reasonCode']), ('paused', 'AMBIGUOUS'))
+        self.assertEqual(end['_ledger']['pending'], r['_ledger']['pending'])
+        self.assertEqual(self.b.posts, ['buy'])
+        self.assertEqual(self.b.marks[-1], end)
+
+    def test_injected_policy_and_stale_market(self):
+        alternative = Mock(wraps=policy, Opening=policy.Opening)
+        result = session.tick(command('paper'), now=T+31, policy=alternative,
+                              market_provider=lambda: M)
+        self.assertEqual(result['reasonCode'], 'UNAVAILABLE')
+        alternative.opening.assert_not_called()
+        result = session.tick(command('paper'), now=T, policy=alternative,
+                              market_provider=lambda: M)
+        self.assertTrue(result['active'])
+        alternative.opening.assert_called_once_with('15.00', M, 48)
+
+    def test_pure_policy_uses_only_public_inputs(self):
+        with patch('urllib.request.urlopen', side_effect=AssertionError('unexpected I/O')):
+            proposal = policy.opening('15.00', M, 48)
+            self.assertEqual(proposal.quantity, D('.02'))
+            self.assertEqual(policy.refill(proposal.quantity, D('.0198')), D('.0002'))
+            self.assertEqual(policy.refill(proposal.quantity, D('.02')), D(0))
+            self.assertIsNone(policy.margin_target(D(100), D(120)))
+            self.assertEqual(policy.margin_target(D(100), D('119.99')), D(150))
+        self.assertFalse(self.b.posts)
+
+    def test_policy_never_receives_account_or_execution_handles(self):
+        with patch.object(policy, 'opening', wraps=policy.opening) as opening, \
+             patch.object(policy, 'margin_target', wraps=policy.margin_target) as margin, \
+             patch.object(policy, 'refill', wraps=policy.refill) as refill:
+            r = self.run_tick()
+            self.b.fee(1, '.0001')
+            end = self.run_tick(r, T+1)
+            self.assertTrue(end['active'])
+            opening.assert_called_once_with('15.00', M, 48)
+            margin.assert_called_once_with(M.mark, self.b.wallet['liquidation'])
+            refill.assert_called_once_with(D('.02'), D('.0199'))
+
+    def test_host_rechecks_quantity_lot_and_budget(self):
+        proposal = policy.opening('15.00', M, 48)
+        for mode in ('live', 'paper'):
+            for quantity, reason in ((D('NaN'), 'INVALID_TARGET'),
+                                     (D('-.01'), 'INVALID_TARGET'),
+                                     (D('.025'), 'NOTIONAL_LIMIT'),
+                                     (D('.03'), 'CASH_LIMIT')):
+                with self.subTest(mode=mode, quantity=quantity), \
+                     patch.object(policy, 'opening', return_value=replace(proposal, quantity=quantity)):
+                    r = self.run_tick(command(mode))
+                    self.assertFalse(r['active'])
+                    self.assertEqual(r['reasonCode'], reason)
+                    self.assertNotIn('_ledger', r)
+        self.assertFalse(self.b.posts)
+        self.assertFalse(self.b.quotes)
+
+    def test_host_rejects_excess_refill_before_quote(self):
+        r = self.run_tick()
+        self.b.fee(1, '.0001')
+        with patch.object(policy, 'refill', return_value=D('.01')):
+            end = self.run_tick(r, T+1)
+        self.assertFalse(end['active'])
+        self.assertEqual(end['reasonCode'], 'INVALID_TARGET')
+        self.assertEqual(self.b.posts, ['buy', 'short', 'margin'])
+        self.assertEqual(len(self.b.quotes), 1)
+
+    def test_host_rejects_unsafe_margin_target(self):
+        r = self.run_tick()
+        for liquidation, goal in (('530', '700'), ('530', '510'), ('590', '650')):
+            self.b.wallet['liquidation'] = D(liquidation)
+            with self.subTest(liquidation=liquidation, goal=goal), \
+                 patch.object(policy, 'margin_target', return_value=D(goal)):
+                end = self.run_tick(r, T+1)
+                self.assertFalse(end['active'])
+                self.assertEqual(end['reasonCode'], 'INVALID_TARGET')
+        self.assertEqual(self.b.posts, ['buy', 'short', 'margin'])
 
     def test_no_implicit_start_or_unconfirmed_funds(self):
         for update in (dict(state='stopped'),dict(state='paused'),dict(active=False),
@@ -118,7 +218,7 @@ class TickTests(unittest.TestCase):
             self.run_tick(dict(command(),**update))
         self.assertFalse(self.b.marks and self.b.marks[-1]['active'])
         self.assertFalse(self.b.posts)
-        self.assertEqual(runner.tick(command(),self.b,now=T,market=M)['reasonCode'],
+        self.assertEqual(session.tick(command(),self.b,policy=policy,now=T,market_provider=lambda: M)['reasonCode'],
                          'CHECKPOINT_REQUIRED')
         self.b.dedicated=False
         self.assertEqual(self.run_tick()['reasonCode'],'BNB_ISOLATION_REQUIRED')
@@ -207,8 +307,8 @@ class TickTests(unittest.TestCase):
             self.b.marks.append(snapshot)
             if snapshot['_ledger']['pending']:
                 raise OSError('disk full')
-        with self.assertRaises(runner.CheckpointError):
-            runner.tick(command(),self.b,fail_when_pending,now=T,market=M)
+        with self.assertRaises(session.CheckpointError):
+            session.tick(command(),self.b,fail_when_pending,policy=policy,now=T,market_provider=lambda: M)
         self.assertFalse(self.b.posts)
 
     def test_legacy_change_or_no_automatic_rebinding(self):
@@ -316,6 +416,23 @@ class TickTests(unittest.TestCase):
 
 
 class AdapterTests(unittest.TestCase):
+    def test_public_prices_and_lot_filters(self):
+        filters = [dict(filterType='LOT_SIZE', stepSize='.001', minQty='.001', maxQty='2200'),
+                   dict(filterType='MARKET_LOT_SIZE', stepSize='.01', minQty='.01', maxQty='2000'),
+                   dict(filterType='MIN_NOTIONAL', notional='5')]
+        metadata = dict(symbols=[dict(symbol='BNBUSDT', status='TRADING', filters=filters)])
+        pairs = [dict(fromAsset='USDT', toAsset='BNB', fromAssetMinAmount='.01',
+                      toAssetMinAmount='.000022', toAssetMaxAmount='2100',
+                      fromAssetMaxAmount='1000000')]
+        spot = dict(symbol='BNBUSDT', askPrice=str(M.ask))
+        future = dict(symbol='BNBUSDT', markPrice=str(M.mark), indexPrice=str(M.index), time=T*1000)
+        with patch.object(bnb_public, '_read', side_effect=[metadata, pairs, spot, future]):
+            self.assertEqual(bnb_public.public_market(Market), M)
+        with patch.object(bnb_public, '_read',
+                          side_effect=[metadata, pairs, dict(spot, symbol='OTHER'), future]):
+            with self.assertRaisesRegex(ValueError, 'pair'):
+                bnb_public.public_market(Market)
+
     def configured(self):
         return {'accountConfig':dict(canTrade=True,dualSidePosition=True,multiAssetsMargin=False),
                 'feeBurn':dict(feeBurn=True),

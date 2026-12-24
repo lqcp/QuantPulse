@@ -31,7 +31,8 @@ def dec(x):
 
 
 class Binance:
-    def __init__(self, key, secret, *, dedicated=False):
+    def __init__(self, key, secret, *, dedicated=False, before_post=None):
+        self._before_post = before_post
         self.dedicated = dedicated is True
         self._key = key
         self._secret = secret
@@ -54,6 +55,8 @@ class Binance:
                                            context=ssl.create_default_context())
         try:
             if post:
+                if self._before_post is not None:
+                    self._before_post()
                 conn.request('POST', path, form, headers)
             else:
                 conn.request('GET', path+'?'+form, headers=headers)

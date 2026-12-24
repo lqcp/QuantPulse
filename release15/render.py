@@ -5,7 +5,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 root=Path(__file__).resolve().parents[1]
 mobile=root/'numeric/mobile'
-sys.path.insert(0,str(root/'bnb_fee_hedge'))
+sys.path.insert(0,str(root/'server'/'strategy'/'bnb_fee_hedge'))
 from integrate import integrate
 p=argparse.ArgumentParser()
 p.add_argument('--write',action='store_true')

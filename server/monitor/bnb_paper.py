@@ -1,7 +1,7 @@
 """Read confirmed demo fills and settled BNB funding for the paper hedge.
 
 Call only inside the paper worker's session lock. Pass events(state) directly
-to runner.tick and commit its returned state and cursor as a single record.
+to bnb_session.tick and commit its returned state and cursor as a single record.
 The first tick opens the simulated position and sets its start time. Subsequent
 ticks match the demo's actual fill commission, modeled with the 10% BNB credit.
 The source ledger is never changed. No live account API or secret is used.

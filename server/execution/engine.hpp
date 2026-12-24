@@ -264,10 +264,15 @@ struct Engine {
         auto& p=s["pos"];
         if(!job["stopOrder"].is_null())clearStop(p);
         p["forceExit"]=job["reason"];
+        const auto failures=p["exitNoProgress"].i(0);
+        check(failures>=0 && failures<LLONG_MAX,"EXIT_ATTEMPTS");
+        p["exitNoProgress"]=event=="PARTIAL_EXIT"?0LL:failures+1;
         exit_policy::defer(p,now_ms());
+        if(exit_policy::exhausted(p))p.erase("nextExitMs");
         s.erase("pending");
         book.save(event,data);
-        exitAlert(code==-4131?"EXIT_PRICE_FILTER":event,code);
+        exitAlert(exit_policy::exhausted(p)?"EXIT_MANUAL_REVIEW":
+                  code==-4131?"EXIT_PRICE_FILTER":event,code);
         restoreProtection();
     }
     void protect(bool restoring=false){
@@ -466,6 +471,14 @@ struct Engine {
         static const std::set<string> terminal={"FILLED","EXPIRED","EXPIRED_IN_MATCH","CANCELED","REJECTED"};
         check(terminal.count(o["status"].str()),"order still pending");
         Money qty=o["executedQty"].num();
+        if(entering){
+            using D=sizing_detail::Decimal;
+            const auto intent=D::field(job["qty"]);
+            const auto executed=D::field(o["executedQty"],true);
+            check(D::field(o["origQty"]).str()==intent.str() && !(intent<executed) &&
+                  (o["status"].str()!="FILLED" || executed.str()==intent.str()) &&
+                  (o["status"].str()!="REJECTED" || executed.zero()),"ENTRY_RECEIPT_MISMATCH");
+        }
 #ifdef HH_LIVE
         if(!entering){
             using D=sizing_detail::Decimal;
@@ -501,7 +514,7 @@ struct Engine {
         p["params"]=job["params"];
         p["registering"]=true;
 #endif
-        s["pos"]=p;s["done"]=job["t"];s["reason"]="ENTER";s["slot_status"]=SUCCESS;
+        s["pos"]=p;s["done"]=std::max(s["done"].i(0),job["t"].i());s["reason"]="ENTER";s["slot_status"]=SUCCESS;
         s.erase("pending");book.save("ENTRY",p);
         protect();fee();
     }
@@ -582,13 +595,10 @@ struct Engine {
                 s.erase("pending");book.save("NOT_SENT",job["cid"]);
                 throw std::runtime_error("entry state changed before POST");
             }
-            if(e.uncertain){
+            if(!exit_policy::refused(e)){
+                // Unknown transport outcome or duplicate ID. Release account
+                // locks, keep the intent and resolve only the original ID.
                 book.save("AMBIGUOUS",job["cid"]);
-                for(int wait:{350,1000,2000}){
-                    delay(wait);
-                    try{result=lookup(job);}catch(const DemoError& q){if(q.code==-2013)continue;throw;}
-                    settle(result);return;
-                }
             }else if(e.kind=="rejected"&&e.code<0){
                 s.erase("pending");
                 if(opening)finish("REJECTED","BLOCKED");
@@ -610,7 +620,7 @@ struct Engine {
         }
         book.save("RECEIPT",receipt);settle(result);
     }
-    void close(string reason){
+    void close(string reason,const std::function<bool()>& authorized={}){
 #ifdef HH_LIVE
         hh_share::Lock sharedLock;
 #endif
@@ -619,16 +629,21 @@ struct Engine {
 #endif
         check(!pending() && hasPosition(),"ORDER_RECONCILIATION_REQUIRED");
         J& p=s["pos"];
-        if(exit_policy::waiting(p,now_ms())){
+        if(exit_policy::exhausted(p) || exit_policy::waiting(p,now_ms())){
             // A crash may have interrupted the re-arm after deferExit().
             if(p["stop"].is_null() && p["nextGuardMs"].i(0)<=now_ms())
                 restoreProtection();
+            if(exit_policy::exhausted(p)){
+                if(!p["stop"].is_null())exitAlert("EXIT_MANUAL_REVIEW",p["exitAlert"]["code"].i(0));
+                throw std::runtime_error("EXIT_MANUAL_REVIEW");
+            }
             throw std::runtime_error("EXIT_BACKOFF");
         }
 #ifdef HH_LIVE
         noExternalOrders(p);
 #endif
         confirm(p);
+        if(authorized)check(authorized(),"STALE_EXIT");
 #ifdef HH_LIVE
         // When the venue holds the other strategy's quantity too, a stop
         // racing a second close can consume that quantity. Never submit the
@@ -637,6 +652,9 @@ struct Engine {
         if(!stop.empty()){
             auto current=api.get(A,{{"clientAlgoId",stop}});
             if(validStop(p,current)){
+                // Once the original protection has been cancelled, finish
+                // the already committed exit or restore protection.
+                if(authorized)check(authorized(),"STALE_EXIT");
                 p["closing"]=true;p["forceExit"]=reason;
                 book.save("CANCEL_FOR_EXIT",stop);
                 cancel(stop);
@@ -656,9 +674,9 @@ struct Engine {
         }
 #endif
         p["attempt"]=p["attempt"].i(0)+1;p["forceExit"]=reason;
-        if(reason=="STOP_UNAVAILABLE"||reason=="CAP"||reason=="GAP"||reason=="SIGNAL_UNAVAILABLE"||reason=="CALENDAR")finish(reason,"BLOCKED");
+        if(reason=="STOP_UNAVAILABLE"||reason=="CAP")finish(reason,"BLOCKED");
         try{
-            submit(J::object({{"kind","EXIT"},{"cid",(string(CLIENT_PREFIX)+"x")+p["opened"].str()+"_"+p["attempt"].str()},
+            submit(J::object({{"kind","EXIT"},{"cid",exit_policy::closeId(p)},
                 {"t",t},{"symbol",p["symbol"]},{"side",-p["side"].i()},{"qty",p["qty"]},{"reason",reason}}));
         }catch(...){
             if(pending())exitAlert("EXIT_RECONCILIATION_REQUIRED");
@@ -732,8 +750,9 @@ struct Engine {
             guardConfirmed(p);
         }else if(p["forceExit"].is_null())protect();
         if(!p["forceExit"].is_null()){close(p["forceExit"].str());throw std::runtime_error("exit recovered");}
-        if(p["slot"].i()<t-BAR){close("GAP");throw std::runtime_error("missed close");}
-        if(!paused()&&p["slot"].i()==t)fee();
+        // The strategy clock has no authority over an existing leg. A stale
+        // slot, missing plugin or late callback must never manufacture an exit.
+        if(!paused())fee();
     }
     void enter(const string& sym,int side,const J& quote,J prep,const std::function<bool()>& authorize={}){
 #ifdef HH_LIVE
@@ -750,7 +769,7 @@ struct Engine {
         submit(prep,authorize);
     }
     string finish(const string& why,const string& status=SUCCESS){
-        s["done"]=t;s["reason"]=why;s["slot_status"]=status;
+        s["done"]=std::max(t,s["done"].i(0));s["reason"]=why;s["slot_status"]=status;
         book.save("SLOT",J::object({{"slot",t},{"why",why},{"status",status}}));return status;
     }
 };

@@ -102,7 +102,7 @@ class BnbController(unittest.TestCase):
                     ("rounds", (0, 49, -1, True, "1", 1.0, None)),
                     ("dedicated", (False, 1, "true", None)),
                     ("strategy", (None, "rotate236", "", "zhipu")),
-                    ("extra", (True,))):
+                    ("strategyDigest", ("0" * 64,)), ("extra", (True,))):
                 for value in values:
                     with self.subTest(env=env, key=key, value=value):
                         self.f.send(self.command(env=env, **{key: value}), "invalid_request")
@@ -167,6 +167,7 @@ class BnbController(unittest.TestCase):
             self.assertEqual(self.active[env]["id"], job["id"])
             self.assertIs(self.active[env]["dedicated"], True)
             self.assertEqual(self.active[env]["strategy"], STRATEGY)
+            self.assertEqual(self.active[env]["strategyDigest"], control.registry.bnb_registration().digest)
             self.assertEqual(self.active[env]["cap"], "15.00")
             self.assertEqual(self.active[env]["rounds"], 48)
         f.worker.close()
@@ -234,6 +235,58 @@ class BnbController(unittest.TestCase):
         self.start.assert_called_once()
         self.assertEqual(self.active, {})
         self.assertEqual(self.f.actions, [])
+
+    def test_missing_package_blocks_start_but_not_stop_or_existing_reservation(self):
+        self.f.send(self.f.job("bind"))
+        for env in ("paper", "live"):
+            self.f.send(self.command(env=env))
+        self.f.check.reset_mock()
+        with patch.object(control.registry, "bnb_registration", return_value=None):
+            for env, key in (("paper", "bnbPaper"), ("live", "bnbLive")):
+                status = self.f.send(self.command(env=env), "not_ready")
+                bnb = json.loads(status[key])
+                self.assertTrue(bnb["active"])
+                self.assertFalse(bnb["ready"])
+                self.assertEqual(self.reserved.return_value, 15)
+                self.f.send(self.command("stop", env))
+        self.f.check.assert_not_called()
+        self.assertFalse(self.active)
+        self.assertEqual(self.reserved.return_value, 0)
+
+    def test_release_change_during_account_check_revokes_authorization(self):
+        self.f.send(self.f.job("bind"))
+        registered = control.registry.bnb_registration()
+        with patch.object(control.registry, "bnb_registration", return_value=registered) as lookup:
+            def release_changed(*args, **kwargs):
+                lookup.return_value = None
+                return "ok", "21.2"
+            self.f.check.side_effect = release_changed
+            self.f.send(self.command(), "not_ready")
+            self.no_side_effects()
+
+    def test_partial_install_keeps_status_and_live_stop_all(self):
+        self.f.send(self.f.job("bind"))
+        self.f.send(self.command())
+        self.enabled.return_value = False
+        with patch.object(control.bnb_control, "installed", return_value=False):
+            # The state file survives the release, even with both units absent.
+            control.bnb_control.write(control.bnb_control.request(self.f.worker.state, "live"),
+                                      dict(active=True, budget="15.00"))
+            status = self.f.worker.status()
+            self.assertNotIn("bnbPaper", status)
+            self.assertFalse(json.loads(status["bnbLive"])["ready"])
+            self.assertTrue(json.loads(status["bnbLive"])["active"])
+            self.f.send(self.f.job("stop"))
+        self.stop.assert_called_once_with(self.f.worker.state, "live")
+        self.assertFalse(self.active)
+
+    def test_absent_positions_lock_blocks_live_start_and_preserves_stop(self):
+        self.f.send(self.f.job("bind"))
+        self.f.guard.unlink()
+        self.f.send(self.command(), "not_ready")
+        self.no_side_effects()
+        self.f.send(self.command("stop"))
+        self.stop.assert_called_once()
 
     def test_other_live_strategy_cannot_spend_bnb_reserve(self):
         self.f.send(self.f.job("bind"))

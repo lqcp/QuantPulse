@@ -9,7 +9,7 @@ ts=lambda hour: int(datetime(2026,12,23,hour,tzinfo=timezone(timedelta(hours=8))
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 build=['g++','-std=c++17','-O0','-ffp-contract=off','-DQP_FIXTURE','-DHH_OFFLINE_TEST']+[
  '-I'+str(ROOT/x) for x in 'execution storage market strategy monitor risk'.split()]
-libs=['-l:'+find_library(n) for n in ('json-c','sqlite3')]
+libs=['-l:'+find_library(n) for n in ('json-c','sqlite3','crypto')]
 assert __debug__
 with tempfile.TemporaryDirectory() as d:
     d=Path(d)

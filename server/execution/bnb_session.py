@@ -5,16 +5,34 @@ must lock each account across ticks, persist *all* returned state, and provide
 a durable checkpoint(snapshot) before live effects. Never reset a pending book.
 """
 from copy import deepcopy
+from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR
 from hashlib import sha256
 import re
 import time
 
-if __package__:
-    from .hedge import Market, plan, budget, money, D, ZERO, ONE, SLACK, UNIT
-    from .exchange import Blocked, require, dec, SYMBOL
-else:
-    from hedge import Market, plan, budget, money, D, ZERO, ONE, SLACK, UNIT
-    from exchange import Blocked, require, dec, SYMBOL
+from execution.bnb_exchange import Blocked, require, dec, SYMBOL
+
+# Host limits are independent of proposed quantities and the installed strategy.
+ZERO = D(0)
+CENT = D('.01')
+UNIT = D('.00000001')
+SLACK = D('1.01')
+
+
+def money(value, step=CENT, up=False):
+    return (value / step).to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR) * step
+
+
+def budget(value):
+    require(isinstance(value, str) and re.fullmatch(r'(?:0|[1-9][0-9]{0,7})(?:\.[0-9]{1,2})?', value)
+            and dec(value) > ZERO, 'INVALID_COMMAND')
+    return dec(value)
+
+
+def requested(value):
+    require(type(value) is D and value.is_finite() and value >= ZERO, 'INVALID_TARGET')
+    return value
+
 
 REASONS = {
     'BNB_ISOLATION_REQUIRED': '需确认本账户的 BNB 由本策略独占、用于全账户合约手续费。',
@@ -54,6 +72,7 @@ REASONS = {
     'EXCHANGE_UNAVAILABLE': '交易所请求失败，未确认的操作不会重试。',
     'EXCHANGE_RATE_LIMIT': '交易所接口限频，请稍后核对。',
     'INCOME_WINDOW_FULL': '手续费流水超出对账窗口，已暂停。',
+    'INVALID_TARGET': '策略目标超出已授权范围，已暂停。',
     'INVALID_COMMAND': '启动指令格式不正确。',
     'SESSION_CHANGED': '策略会话或已锁定预算发生变化，请核对账本。',
     'LEDGER_MISSING': '无法确认上次的对冲记录，已阻止重新开仓。',
@@ -73,11 +92,12 @@ def fmt(n):
 
 
 class _Book:
-    def __init__(self, state, broker, checkpoint, now, market, events):
+    def __init__(self, state, broker, checkpoint, now, policy, market_provider, events):
         self.s, self.b, self.checkpoint = state, broker, checkpoint
         self.live = state.get('mode') == 'live'
         self.clock = (lambda: int(time.time()*1000)) if now is None else (lambda: int(now*1000))
-        self.market, self.events = market, events
+        self.policy, self.market_provider = policy, market_provider
+        self.market, self.events = None, events
         self.l = state.get('_ledger')
         self.snap = None
 
@@ -123,30 +143,41 @@ class _Book:
     def init(self):
         s, m = self.s, self.market
         require(s['state']=='pending', 'LEDGER_MISSING')
-        p = plan(s['budget'],m,s['rounds'])
-        s['minimum'] = fmt(p['minimum'])
-        require(p['ok'], 'MINIMUM')
+        cap = budget(s['budget'])
+        p = self.policy.opening(s['budget'], m, s['rounds'])
+        require(type(p) is self.policy.Opening, 'INVALID_TARGET')
+        s['minimum'] = fmt(requested(p.minimum))
+        qty = requested(p.quantity)
+        require(qty > ZERO, 'MINIMUM')
+        require(m.qty_min <= qty <= m.qty_max and m.bnb_min <= qty <= m.bnb_max
+                and qty % m.step == ZERO and qty * m.mark >= m.notional
+                and m.convert_min <= qty * m.ask and qty * m.ask * SLACK <= m.usdt_max,
+                'NOTIONAL_LIMIT')
+        # Compute all spend limits locally, before either paper or live actions.
+        buy = money(qty * m.ask * SLACK, up=True)
+        margin = money(qty * m.mark * D('.30'), up=True)
+        pad = money(qty * m.mark * D('.001'), up=True)
+        require(buy <= m.usdt_max and buy + margin + pad <= money(cap * D('.85')), 'CASH_LIMIT')
         if self.live:
             a = self.snap
             require(a['short']==0 and a['bnb']==0, 'EXISTING_BNB')
-            require(a['available']>=p['budget'], 'INSUFFICIENT_AVAILABLE')
-            require(p['quantity']*m.mark*SLACK<=a['limit'], 'NOTIONAL_LIMIT')
+            require(a['available']>=cap, 'INSUFFICIENT_AVAILABLE')
+            require(qty*m.mark*SLACK<=a['limit'], 'NOTIONAL_LIMIT')
         self.l = s['_ledger'] = dict(
             seq=0, log=[], started=self.clock(), cursor=self.clock(), seen={}, quotes=[],
             session=s['session'], mode=s['mode'], budget=s['budget'], rounds=s['rounds'],
             account=self.snap['account'] if self.live else 'paper',
-            phase='planned', pending=None, quantity=fmt(p['quantity']),
-            perRound=fmt(p['perRound']), daily=fmt(p['daily']),
-            buyLimit=fmt(p['buyLimit']), margin=fmt(p['margin']), pad=fmt(p['tradingBuffer']),
+            phase='planned', pending=None, quantity=fmt(qty),
+            perRound=fmt(requested(p.per_round)), daily=fmt(requested(p.daily)),
+            buyLimit=fmt(buy), margin=fmt(margin), pad=fmt(pad),
             cost='0', short='0', bnb='0', funding='0', fundingPaid='0',
             feesBNB='0', hedgeFee='0', extraFee='0', entry='0')
         self.log('allocated', budget=s['budget'], quantity=self.l['quantity'])
         s['state']='running'
         if not self.live:
-            q=p['quantity']
-            self.l.update(phase='hedged',cost=fmt(p['buyLimit']),short=fmt(q),bnb=fmt(q),
+            self.l.update(phase='hedged',cost=fmt(buy),short=fmt(qty),bnb=fmt(qty),
                           entry=fmt(m.mark))
-            self.log('paper_open', quantity=fmt(q), cost=self.l['cost'])
+            self.log('paper_open', quantity=fmt(qty), cost=self.l['cost'])
 
     def refresh(self):
         self.snap = self.b.snapshot()
@@ -376,8 +407,13 @@ class _Book:
                 l['margin']=fmt(wallet)
             if not extra:
                 l['phase']='hedged'
-        elif liq<m.mark*D('1.20'):
-            need=money((m.mark*D('1.50')-liq)*q*D('1.005'),up=True)
+        else:
+            goal=self.policy.margin_target(m.mark,liq)
+            if goal is None:
+                return False
+            require(liq < m.mark * D('1.20') and liq < requested(goal) <= m.mark * D('1.50'),
+                    'INVALID_TARGET')
+            need=money((goal-liq)*q*D('1.005'),up=True)
             extra=money(min(need,self.left()))
             require(extra>0,'MARGIN_LIMIT')
             self.add('margin',extra)
@@ -413,9 +449,9 @@ class _Book:
             self.refresh()
             if self.l and self.l['phase']=='hedged' and self.l['pending'] is None:
                 require(self.snap['short']==dec(self.l['short'])>0, 'POSITION_MISMATCH')
-        # Only the host may inject a market for offline tests. Production calls
-        # leave market unset and use the public exchange filters and prices.
-        m=self.market=self.market or Market.public()
+        # Defer public I/O until account validation. A failed fetch follows
+        # the same pause and checkpoint path as any other unavailable data.
+        m = self.market = self.market_provider()
         m.fresh(self.clock()//1000)
         if self.l is None:
             self.init()
@@ -437,8 +473,10 @@ class _Book:
             self.note('WAIT_BALANCE')
             return
         l.pop('balanceWait',None)
-        due=dec(l['quantity'])-dec(l['bnb'])
-        require(ZERO<=due<=dec(l['quantity']),'BALANCE_MISMATCH')
+        target, inventory = dec(l['quantity']), dec(l['bnb'])
+        require(ZERO <= inventory <= target and target == dec(l['short']), 'BALANCE_MISMATCH')
+        due = requested(self.policy.refill(target, inventory))
+        require(due <= target - inventory, 'INVALID_TARGET')
         if due:
             self.convert(due)
 
@@ -447,9 +485,10 @@ class CheckpointError(RuntimeError):
     pass
 
 
-def tick(state, broker=None, checkpoint=None, *, now=None, market=None, events=()):
+def tick(state, broker=None, checkpoint=None, *, policy, market_provider, now=None, events=()):
     """Return a JSON-ready snapshot. Live actions require durable checkpoints.
 
+    The host injects the verified policy and a no-argument public market provider.
     Paper events are dicts with id, time (Unix s or ms), symbol, kind and amount.
     fee = actual BNB fee; feeUSDT = already discounted fee in USDT;
     funding = signed expense in USDT, negative for a credit.
@@ -462,7 +501,7 @@ def tick(state, broker=None, checkpoint=None, *, now=None, market=None, events=(
     if s.get('active') is not True or s.get('state') not in ('pending','running'):
         s['active']=False
         return s
-    book=_Book(s,broker,checkpoint,now,market,events)
+    book=_Book(s,broker,checkpoint,now,policy,market_provider,events)
     try:
         book.run()
     except CheckpointError:

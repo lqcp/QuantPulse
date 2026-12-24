@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
 python3 release15/render.py
-(cd bnb_fee_hedge && python3 -m unittest -q test_hedge test_runner)
+(cd server/strategy/bnb_fee_hedge && python3 -B -m unittest -q test_hedge)
 node release15/check-bnb.cjs --dom
 (
  cd numeric
@@ -13,4 +13,5 @@ node release15/check-bnb.cjs --dom
 )
 python3 -B ci/package.py --strategy-only
 python3 -B server/tests/test_bnb_paper.py
+QP_TEST_BNB_ZIP="$PWD/dist/bnb_fee_hedge.zip" python3 -B server/tests/test_bnb_worker.py
 bash ci/check-server.sh
