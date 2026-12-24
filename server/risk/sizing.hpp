@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include "parameters.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -200,7 +201,7 @@ inline const J& one(const J& doc, const std::string& symbol) {
 }
 }  // namespace sizing_detail
 
-inline std::string stop_price(long double opening, int side, long double tick, int stop=30) {
+inline std::string stop_price(long double opening, int side, long double tick, int stop=hh_control::baselineStop) {
     using sizing_detail::Decimal;
     sizing_detail::direction(side);
     return sizing_detail::protective(Decimal::number(opening), side, Decimal::number(tick), stop).str();
@@ -208,7 +209,7 @@ inline std::string stop_price(long double opening, int side, long double tick, i
 
 inline std::pair<std::string, std::string> size_order(
         const J& symbol_info, const J& premium, const J& book, const std::string& symbol,
-        int side, long double wallet, long double available, int stop=30) {
+        int side, long double wallet, long double available, int stop=hh_control::baselineStop) {
     using sizing_detail::Decimal;
     using sizing_detail::one;
     sizing_detail::direction(side);
@@ -298,12 +299,12 @@ inline std::pair<std::string, std::string> size_order(
 }
 
 template<typename T, std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, int>, int> = 0>
-inline std::string stop_price(long double opening, T side, long double tick, int stop=30) {
+inline std::string stop_price(long double opening, T side, long double tick, int stop=hh_control::baselineStop) {
     return stop_price(opening, sizing_detail::checked_side(side), tick, stop);
 }
 template<typename T, std::enable_if_t<std::is_arithmetic_v<T> && !std::is_same_v<T, int>, int> = 0>
 inline std::pair<std::string, std::string> size_order(
         const J& info, const J& premium, const J& book, const std::string& symbol,
-        T side, long double wallet, long double available, int stop=30) {
+        T side, long double wallet, long double available, int stop=hh_control::baselineStop) {
     return size_order(info, premium, book, symbol, sizing_detail::checked_side(side), wallet, available, stop);
 }

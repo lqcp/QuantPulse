@@ -18,6 +18,7 @@ with tempfile.TemporaryDirectory() as d:
         base=ROOT/'strategy'/slot
         package=d/(slot+venue)
         shutil.copytree(base,package)
+        shutil.copyfile(ROOT/'risk'/(slot+'-config-live.json'),package/'config-live.json')
         exe=package/('worker-'+venue)
         host=d/'probe'
         flags=(['-DHH_CONTROL','-DHH_LIVE'] if venue=='live' else [])+(['-DQP_SINGLE'] if single else [])

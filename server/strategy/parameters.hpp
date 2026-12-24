@@ -4,8 +4,22 @@
 // Integers preserve the exact settings approved by the phone. Stop and score
 // are in tenths of a percentage point. Usage is in whole percentage points.
 namespace hh_control {
+inline constexpr bool rotationBaseline=std::string_view(STRATEGY_ID)=="ROTATE236";
+inline constexpr int baselineStop=rotationBaseline ? 25 : 30;
+
+// Static host configuration is a startup guard only. Older rotation installs
+// contain 0.03. Accept that exact JSON value without copying it to a plan.
+// Live orders always use the explicit stop in the approved run.
+inline bool validBaselineStop(const J& value) {
+    if constexpr(rotationBaseline) {
+        // JSON decimals are read as doubles by J::convert.
+        return value.is_number() && (value.num()==baselineStop/1000.0 || value.num()==0.03);
+    }
+    return fabsl(value.num()-baselineStop/1000.L)<1e-12L;
+}
+
 struct Params {
-    int days=60, samples=1, score=0, stop=30, usage=100;
+    int days=60, samples=1, score=0, stop=baselineStop, usage=100;
     std::string side="both";
     // Empty internally denotes a legacy six-field plan. An explicit empty
     // tune is invalid and must not silently fall back to legacy behavior.

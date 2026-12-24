@@ -1,6 +1,8 @@
 # QuantPulse · 量化视窗
 
-本仓库包含六个服务端模块、安卓客户端及 [BNB 手续费对冲策略](bnb_fee_hedge/README.md)。本次安卓发布目标为 **1.0.15**，版本码 **16**。正式版本以应用内更新渠道的签名包为准。
+本仓库包含六个服务端模块、安卓客户端及 [BNB 手续费对冲策略](bnb_fee_hedge/README.md)。本次安卓发布目标为 **1.0.16**，版本码 **17**。正式版本以应用内更新渠道的签名包为准。
+
+原版 236 合约轮选的模拟盘、实盘和手机回测均以 **每半小时止损 2.5%** 为基准。智谱专版仍为 3%。已签署的实盘计划沿用确认时的参数。旧版手机仍可能提交 3%，请先更新手机端并核对启动确认页。
 
 **部署代码不会自动启动 BNB 对冲。** 模拟盘和实盘使用独立的会话、预算和账本，可以分别启动和停止。实盘需要在配对设备上另行确认。停止后已有仓位和挂单保留，用户需要自行管理。
 
@@ -42,10 +44,10 @@ python3 -B ci/package.py
 
 安卓源码在 `numeric/mobile/`，页面模板在 `release15/base-1.0.13.html`。页面组件在 `bnb_fee_hedge/plaza.js` 和 `plaza.css`。开发时可运行 `python3 -B release15/render.py --write` 生成页面。
 
-正式更新需要明确的版本请求。修改页面、组件或安卓 Java 后，在本地使用 `ci/prepare_update.py` 生成下一版本，再验证并提交。版本码必须连续递增。以下命令适用于 **1.0.15 已成功发布且本地仍为版本码 16** 时准备后续更新。
+正式更新需要明确的版本请求。修改页面、组件或安卓 Java 后，在本地使用 `ci/prepare_update.py` 生成下一版本，再验证并提交。版本码必须连续递增。以下命令适用于 **1.0.16 已成功发布且本地仍为版本码 17** 时准备后续更新。
 
 ```bash
-python3 -B ci/prepare_update.py --code 17 --notes "填写本次面向用户的更新说明"
+python3 -B ci/prepare_update.py --code 18 --notes "填写本次面向用户的更新说明"
 bash release15/check.sh
 bash ci/android-build.sh
 python3 -B ci/package.py

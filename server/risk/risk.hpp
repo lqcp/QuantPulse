@@ -196,7 +196,7 @@ public:
         available=std::min(available,J(hh_control::usable(capital,run.params)).num());
         const int stop=run.params.stop;
 #else
-        constexpr int stop=30;
+        constexpr int stop=hh_control::baselineStop;
 #endif
         const auto size=size_order(symbol_info,data[5],data[6],symbol,side,wallet,available,stop);
         const auto finish=Clock::now();

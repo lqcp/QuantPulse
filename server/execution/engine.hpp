@@ -300,7 +300,7 @@ struct Engine {
             check(settings==hh_control::active.params,"STOP_PARAMS");
             const int stop=settings.stop;
 #else
-            constexpr int stop=30;
+            constexpr int stop=hh_control::baselineStop;
 #endif
             string trigger=stop_price(p["opening"].num(),p["side"].i(),p["tick"].num(),stop);
             if(restoring && !p["trigger"].is_null())trigger=p["trigger"].str();

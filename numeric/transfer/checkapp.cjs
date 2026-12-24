@@ -115,6 +115,8 @@ console.log('Home-only live/paper segment, inactive badges, cancellation, stale 
  const view=()=>a.app.innerHTML;
  const on=(act,b=view())=>b.includes('data-act="'+act+'"');
  const curves=()=>a.overlay.innerHTML.match(/<path\b[^>]*class="trialCurve"[^>]*\bd="([^"]+)"/)[1];
+ const proposals=[];
+ a.run('window.Native').openPlan=json=>{proposals.push(JSON.parse(json));return true};
  for(const mode of ['paper','live']){
    if(mode==='live'){
       a.act('nav0');a.act('env:live');a.sync('ok',{connected:false,reason:'not_configured',catalog:{live:r.live}});
@@ -125,12 +127,31 @@ console.log('Home-only live/paper segment, inactive badges, cancellation, stale 
    assert.equal((view().match(/class="plEntry"/g)||[]).length,3);
    assert(on('bnHedge') && view().includes('BNB 手续费对冲策略'));
    for(const key of ['paper','live']){
+     const rotate=key==='paper',baseStop=rotate?25:30;
+     const plan=(action,stop)=>{
+       a.act(action);
+       if(mode==='live')assert.deepStrictEqual(proposals.shift(),{strategy:rotate?'rotate236':'zhipu',
+         params:{days:60,stop,score:0,side:'both',samples:1,usage:100}});
+       assert.equal(proposals.length,0);
+     };
      assert(on('backtest:'+key));a.act('plPeriod:all');a.act('backtest:'+key);
      assert(!a.overlay.hidden);
+     assert(a.overlay.innerHTML.includes(rotate?'每段止损 2.5%':'每半小时重设止损，幅度为 3%'));
+     assert(a.overlay.innerHTML.includes(rotate?'127.56%':'450.04%'));
      if(key==='paper'){a.act('plPeriod:180');assert(a.overlay.innerHTML.includes('180 天'));a.act('plPeriod:all')}
      assert.equal(on('plDefault',a.overlay.innerHTML),mode==='live');
-     a.act('plTab:tune');a.act('tuneReset');
+     plan('plDefault',baseStop);
+     a.act('plTab:tune');
      const original=curves();assert(!a.overlay.innerHTML.includes('baseCurve'));
+     assert(a.overlay.innerHTML.match(/id="val-stop"[^>]*value="([^"]+)"/)[1]===(baseStop/10).toFixed(1));
+     // A deliberate 3% setting on 236 must survive opening the baseline tab.
+     const custom=rotate?30:31;
+     for(let v=baseStop;v<custom;v++)a.act('tune:stop:1');
+     a.act('plTab:stats');plan('plDefault',baseStop);
+     a.act('plTab:tune');plan('plCustom',custom);
+     assert.notEqual(curves(),original);
+     a.act('tuneReset');plan('plCustom',baseStop);
+     assert.equal(curves(),original);
      assert.equal((a.overlay.innerHTML.match(/type="range"/g)||[]).length,key==='live'?4:7);
      if(key==='live'){
        const fixed=a.overlay.innerHTML;
@@ -146,7 +167,13 @@ console.log('Home-only live/paper segment, inactive badges, cancellation, stale 
    }
    a.act('plFav:live');a.act('plFilter:fav');assert(!on('backtest:paper')&&on('backtest:live'));a.act('plFilter:all')
  }
- console.log('Unique strategies, scoped live controls, historical curves, sliders, periods and defaults passed.');
+ // Both the frozen fixture above and a current replay are allowed, but unknown data is rejected.
+ const current={since:1769610600,until:1797523200,count:6202,returnPct:127.55864223018216,feePct:0.04};
+ a.act('nav0');a.act('env:paper');a.sync('ok',{...p,catalog:{paper:current}});a.act('nav2');
+ assert(on('backtest:paper'));
+ a.clock();a.sync('ok',{...p,catalog:{paper:{...current,count:6201}}});
+ assert(!on('backtest:paper')&&view().includes('回测数据待同步'));
+ console.log('Scoped live controls, historical curves, 236 2.5% / Zhipu 3% defaults, custom plans, reset and catalog checks passed.');
 }
 {
 

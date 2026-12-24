@@ -86,6 +86,9 @@ struct Scene {
         }
         enter();
         check(engine->hasPosition() && api.orders==1 && api.qty==side*0.5L,"demo entry");
+        // Fills are 50.01 long and 49.99 short. Round 2.5% toward the entry.
+        check(book->state["pos"]["trigger"].str()==(side==1?"48.76":"51.23"),
+              "demo rotation stop");
         guard=book->state["pos"]["stop"].str();
         protectedNow();
     }

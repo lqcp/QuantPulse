@@ -21,6 +21,7 @@ import control
 
 NOW = 1_800_000_000
 BASE_PARAMS = dict(days=60,stop=30,samples=1,score=0,usage=100,side="both")
+ROTATION_PARAMS = dict(BASE_PARAMS, stop=25)
 DEVICE = "abcd" * 16
 API = "TestApiKey" * 6
 SECRET = "SecretForOfflineTest" * 3
@@ -87,7 +88,8 @@ class Offline(unittest.TestCase):
         self.guard = self.shared / "positions.lock"
         self.guard.touch(mode=0o600)
         for env in control.LIVE_SYMBOLS:
-            self.ledger(run=dict(id="0"*32,issuedAt=NOW,params=BASE_PARAMS),env=env)
+            params = ROTATION_PARAMS if env == "rotation" else BASE_PARAMS
+            self.ledger(run=dict(id="0"*32,issuedAt=NOW,params=params),env=env)
 
     def advance(self, seconds):
         self.now += seconds
@@ -149,7 +151,7 @@ class Offline(unittest.TestCase):
         if op in ("start", "budget") and env == "live":
             cmd.update(cap="20.00", isolated=True, hedge=True, strategy="zhipu")
             if op == "start":
-                cmd["params"] = dict(BASE_PARAMS)
+                cmd["params"] = dict(ROTATION_PARAMS if fields.get("strategy") == "rotate236" else BASE_PARAMS)
         cmd.update(fields)
         if env == 'live' and op == 'start' and cmd.get('strategy') == 'zhipu':
             cmd.setdefault("schedule", control.ZHIPU_SCHEDULE)
@@ -357,7 +359,7 @@ class Offline(unittest.TestCase):
         self.assertNotIn("strategy",s)
         self.check.assert_called_with(API, SECRET, binding=False, strategy="rotate236")
         run = self.worker.live_run("rotation")
-        self.assertEqual(run,dict(run=True,id=start["id"],issuedAt=NOW,symbol="ROTATE236",notional=s["cap"],params=BASE_PARAMS))
+        self.assertEqual(run,dict(run=True,id=start["id"],issuedAt=NOW,symbol="ROTATE236",notional=s["cap"],params=ROTATION_PARAMS))
         self.assertFalse((self.live / "RUN.json").exists())
         self.assertTrue((self.rotation / "allocation.lock").is_file())
         self.assertFalse((self.live / "allocation.lock").exists())

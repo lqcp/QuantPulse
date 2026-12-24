@@ -67,7 +67,9 @@ final class Control {
 
     // Keep validated sliders immutable from the initial review through to encryption.
     private static final class Params {
-        static final Params BASE = new Params(60, 30, 1, 0, 100);
+        static Params defaults(Strategy strategy) {
+            return new Params(60, strategy == Strategy.ROTATE ? 25 : 30, 1, 0, 100);
+        }
         final int days, stop, samples, score, usage;
 
         private Params(int days, int stop, int samples, int score, int usage) {
@@ -659,7 +661,7 @@ final class Control {
                 if (running) p.button("调整单个策略本金", INK, () -> chooseRunning(s, false));
                 p.text("两套策略可同时运行。每套单独确认本金，服务器会拒绝重复启动。", INK);
                 for (Strategy strategy : Strategy.values()) {
-                    p.button("启动" + strategy.name, INK, () -> review(s, new Plan(strategy, Params.BASE)));
+                    p.button("启动" + strategy.name, INK, () -> review(s, new Plan(strategy, Params.defaults(strategy))));
                 }
             } else if (!live() && !running) {
                 p.button("启动策略", INK, () -> confirm(s, "start", "", null));

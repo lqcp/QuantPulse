@@ -585,7 +585,7 @@ function btn(a,s,c=''){return '<button type="button" data-act="'+esc(a)+'" class
 function waves(cls){return '<svg viewBox="0 0 200 120" class="'+cls+'" aria-hidden="true">'+Array.from({length:16},(_,i)=>'<path d="M-5 '+(79+2.6*i)+' C 54 '+(99-3*i)+', 66 '+(6+4*i)+', 111 '+(50+2*i)+' S 165 '+(60-3*i)+', 211 '+(10+3*i)+'" fill="none" stroke="#b5bac0" opacity="'+(.18+.027*i)+'" stroke-width="1.3"/>').join('')+'</svg>'}
 function pairing(){
  if(auth){
-  $('app').innerHTML='<div class="pair"><section>'+brand+'<h1>读取服务器数据</h1><p class="hint">已保存配对码，无需重新输入。交易记录保存在服务器。</p><div id="notice" class="notice down" role="status"></div>'+btn('retry','重新连接','btn')+btn('update','检查更新 · 1.0.15','btn soft')+btn('reset','解除本机配对','btn soft')+'</section></div>';
+  $('app').innerHTML='<div class="pair"><section>'+brand+'<h1>读取服务器数据</h1><p class="hint">已保存配对码，无需重新输入。交易记录保存在服务器。</p><div id="notice" class="notice down" role="status"></div>'+btn('retry','重新连接','btn')+btn('update','检查更新 · 1.0.16','btn soft')+btn('reset','解除本机配对','btn soft')+'</section></div>';
   return
  }
  $('app').innerHTML='<div class="pair"><section>'+brand+'<div class="gallery"><div class="hero" style="border-radius:0;min-height:130px;margin:0;padding:22px">'+waves('deco')+'<div class="row caps" style="color:#45474b">'+ic('server',17)+' SYDNEY</div><div style="font-weight:bold;font-size:23px;margin:10px 0 3px">策略监控中心</div><div class="mut">实盘　/　模拟盘</div></div></div><h1>连接你的服务器</h1><p class="hint">输入单独提供的配对码。交易数据保存在服务器，切换页面不影响运行。</p><label for="code"><b>配对码</b></label><input id="code" type="password" autocomplete="off" autocapitalize="characters" maxlength="42" placeholder="粘贴 24 位配对码" spellcheck="false">'+btn('pair','连接并查看','btn')+'<div id="notice" class="notice down"></div><div class="row" style="justify-content:center;margin:-6px 0 24px">'+btn('demo','离线体验 · 含交易明细示例 '+ic('right',15),'link')+'</div><div class="row mut" style="justify-content:center">'+ic('shield',16)+'仅在实盘设置中填写新建的交易密钥</div></section></div>';
@@ -805,11 +805,11 @@ function render(){
  if($('pick'))$('pick').onchange=e=>{selectRun(e.target.value);whereFrom=null;render()};
 }
 function server(){
- if(!D)return showModal('账户与设置',kv('查看账户',modeTitle())+kv('涨跌颜色','<span class="up">红涨</span> · <span class="down">绿跌</span>')+kv('应用版本','1.0.15')+btn('update','检查更新','btn')+btn('reset','解除本机配对','btn soft'));
+ if(!D)return showModal('账户与设置',kv('查看账户',modeTitle())+kv('涨跌颜色','<span class="up">红涨</span> · <span class="down">绿跌</span>')+kv('应用版本','1.0.16')+btn('update','检查更新','btn')+btn('reset','解除本机配对','btn soft'));
  const ds=D.disk;
  showModal(sample?'离线样本':'服务器与数据', (sample?'':kv('部署区域','AWS · 悉尼')+kv('快照时间',bj(D.asOf)+' 北京时间')+kv('策略状态',badge())+kv('策略定时器',D.timerActive==null?'未知':D.timerActive?'已启用':'关闭'))+
  (ds?kv('硬盘可用',fmt(ds.free/1073741824)+' / '+fmt(ds.total/1073741824)+' GiB')+'<div class="meter"><div style="width:'+Math.round(ds.used/ds.total*100)+'%"></div></div>':'')+
- kv('涨跌颜色','<span class="up">红涨</span> · <span class="down">绿跌</span>')+kv('应用版本','1.0.15')+(sample?'':btn('update','检查更新','btn soft'))+
+ kv('涨跌颜色','<span class="up">红涨</span> · <span class="down">绿跌</span>')+kv('应用版本','1.0.16')+(sample?'':btn('update','检查更新','btn soft'))+
  (sample?btn('login','连接服务器','btn'):'<div class="hint">前台每分钟刷新。切换查看不影响交易。交易密钥只保存在服务器上，手机保留加密的配对信息和设备凭证。</div>'+btn('reset','解除本机配对','btn soft')))
 }
 function go(n){
@@ -1277,6 +1277,10 @@ const replayTape=(()=>{
  }
 })();
 
+// These tape keys identify strategies in either account mode, independently of env.
+const defaults=scope=>({days:60,stop:scope==='paper'?2.5:3,fee:.04,slippage:0,usage:100,score:0,samples:1,side:'both'});
+const initialParams=()=>({paper:defaults('paper'),live:defaults('live')});
+
 // Pure historical replay. The only input outside params is the public candidate tape.
 const replay11 = (() => {
   'use strict';
@@ -1339,7 +1343,7 @@ const replay11 = (() => {
   }
   return function replay11(scope,params={},period='all') {
     check((scope==='paper'||scope==='live')&&params&&typeof params==='object');
-    const {days=60,stop=3,fee=.04,usage=100,slippage=0,side='both',score=0,samples=1}=params;
+    const {days,stop,fee,usage,slippage,side,score,samples}={...defaults(scope),...params};
     check(Number.isInteger(days)&&days>=30&&days<=90&&side==='both');
     check([stop,fee,usage,slippage,score].every(Number.isFinite));
     check(stop>0&&stop<100&&fee>=0&&slippage>=0&&fee+slippage<10&&usage>0&&usage<=100&&score>=0);
@@ -1450,24 +1454,27 @@ const replay11 = (() => {
 })();
 
 
- const keys=['live','paper'],defaults=()=>({days:60,stop:3,fee:.04,slippage:0,usage:100,score:0,samples:1,side:'both'});
- let params={paper:defaults(),live:defaults()},opened='',preset='paper',tab='stats';
+ const keys=['live','paper'];
+ let params=initialParams(),opened='',preset='paper',tab='stats';
  const memo=new Map();
  function base(n,period='all'){
   const k=n+'/'+period;
-  if(!memo.has(k))memo.set(k,replay11(n,defaults(),period));
+  if(!memo.has(k))memo.set(k,replay11(n,{},period));
   return memo.get(k)
  }
  function canTune(){
   if(!auth||sample||page!==2||!data())return false;
   const same=(a,b)=>a.since===b.since&&a.until===b.until&&a.count===b.count&&valid(a.returnPct)&&Math.abs(a.returnPct-b.returnPct)<1e-7&&a.feePct===b.feePct;
-  // During rollout the server can still carry the frozen 1.0.10 replay metadata.
-  // Validate the app's fixed replay independently. Never present the old results.
-  const a=data(),fixed=base('live');
-  return same(fixed,{"since":1784257200,"until":1797523200,"feePct":0.04,"count":381,"returnPct":450.0420231829536})&&(same(a,base(env))||(env==='live'&&same(a,{"since":1784257200,"until":1797523200,"feePct":0.04,"count":634,"returnPct":54.12574746403824})))
+  // Accept only known frozen server metadata during rollout. Display local replays only.
+  const legacy=env==='live'
+   ? {since:1784257200,until:1797523200,feePct:0.04,count:634,returnPct:54.12574746403824}
+   : {since:1769610600,until:1797523200,feePct:0.04,count:6198,returnPct:90.99818127184001};
+  return same(base('live'),{since:1784257200,until:1797523200,feePct:0.04,count:381,returnPct:450.0420231829536})
+   &&same(base('paper'),{since:1769610600,until:1797523200,feePct:0.04,count:6202,returnPct:127.55864223018216})
+   &&(same(data(),base(env))||same(data(),legacy))
  }
  const picked=()=>replay11(preset,params[preset]);
- const changed=()=>Object.keys(defaults()).some(k=>params[preset][k]!==defaults()[k]);
+ const changed=()=>Object.entries(defaults(preset)).some(([k,v])=>params[preset][k]!==v);
  const title=n=>n==='live'?'智谱 · 固定时段':'原版基准';
  const asset=n=>n==='live'?'智谱 · ZHIPUUSDT':'236 合约轮选';
  const windows=()=>opened===env&&preset==='paper'?['7','30','90','180','all']:['7','30','90','all'];
@@ -1475,7 +1482,7 @@ const replay11 = (() => {
  function plan(defaultOnly){
   if(!auth||sample||!visible||!canTune()||opened!==env||$('overlay').hidden||env!=='live'||!keys.includes(preset))return;
   if(defaultOnly!==(tab==='stats'))return;
-  const p=defaultOnly?defaults():params[preset];
+  const p=defaultOnly?defaults(preset):params[preset];
   const candidate={strategy:preset==='live'?'zhipu':'rotate236',params:{
    days:p.days,stop:Math.round(p.stop*10),score:Math.round(p.score*10),side:'both',samples:p.samples,usage:p.usage
   }};
@@ -1548,7 +1555,7 @@ const replay11 = (() => {
   const sort='<label class="plSort">'+orders[u.order]+'<svg width="11" height="7" viewBox="0 0 12 7" fill="currentColor"><path d="M0 0h12L6 7Z"/></svg><select id="plOrder" aria-label="策略排序">'+Object.keys(orders).map(k=>'<option value="'+k+'"'+(k===u.order?' selected':'')+'>'+orders[k]+'</option>').join('')+'</select></label>';
   return head+search+ranges()+'<div class="plTools"><span>历史回测 · 截至 '+date(data().until-1).slice(5).replace('-','/')+'</span>'+sort+'</div><div id="plEntries">'+entries()+'</div>'
  }
- function resetSession(){close();params={paper:defaults(),live:defaults()};screens.live=blank();screens.paper=blank()}
+ function resetSession(){close();params=initialParams();screens.live=blank();screens.paper=blank()}
  function close(){opened='';tab='stats';preset='paper';if(view())view().detail180=false}
  function open(n){
   if(!keys.includes(n)||!canTune())return;
@@ -1722,7 +1729,7 @@ const replay11 = (() => {
  }
  function update(k,value,drag=false,typing=false){
   const p=params[preset];
-  if(k==='reset'){params[preset]=defaults()}
+  if(k==='reset'){params[preset]=defaults(preset)}
   else if(fields().includes(k)&&valid(value)){
    const [,lo,hi,step,digits]=specs[k];
    p[k]=Number(Math.min(hi,Math.max(lo,lo+Math.round((value-lo)/step)*step)).toFixed(digits))
@@ -1772,10 +1779,10 @@ const replay11 = (() => {
   const shown=rowFor(preset),base=rowFor(preset),changed=false,delta=shown.returnPct-base.returnPct;
   const top='<div class="between tuneTotal"><div><small>'+rangeTitle()+'回测收益率</small><div class="num">'+change(shown.returnPct)+'</div></div>'+
    '<div class="end diff">'+(changed?'<small><i></i>基准 '+pct(base.returnPct)+'</small><b class="'+tone(delta)+'">'+(delta>0?'+':'')+fmt(delta)+' 个百分点</b>':'<small>区间净值</small><b>'+fmt(1+shown.returnPct/100,4)+'</b>')+'</div></div>';
-  const outside=range()!=='all';
-  return ranges(true)+top+comparison(shown,base,changed)+'<div class="tuneMetrics">'+summary(shown)+'</div>'+schedule(defaults())+
+  const outside=range()!=='all',p=defaults(preset);
+  return ranges(true)+top+comparison(shown,base,changed)+'<div class="tuneMetrics">'+summary(shown)+'</div>'+schedule(p)+
    (outside?kv('区间盈利笔数',count(shown.won))+'<p class="hint">按北京时间统计至 '+date(shown.until-1)+'，区间初始净值为 1。持仓跨越起点时，收益按区间内的净值变化计算。</p>'+btn('plPeriod:all','查看全期交易统计和月度表现 '+ic('right',16),'plLink'):'')+
-   '<p class="hint">'+(preset==='live'?'每半小时重设止损，幅度为 ':'回看 60 个交易日，每段止损 ')+' 3%，单边费率 '+plain(r.feePct)+'。未计滑点和资金费，回测不代表实际收益。</p>'
+   '<p class="hint">'+(preset==='live'?'每半小时重设止损，幅度为 ':'回看 '+p.days+' 个交易日，每段止损 ')+p.stop+'%，单边费率 '+plain(r.feePct)+'。未计滑点和资金费，回测不代表实际收益。</p>'
  }
  function details(){
   if(!auth||sample||page!==2||!canTune())return;
@@ -1785,7 +1792,7 @@ const replay11 = (() => {
   const top='<div class="plTop">'+btn('close','<svg width="24" height="24" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none"><path d="M21 12H3m8-8-8 8 8 8"/></svg>','plBack')+'<h2>'+(tab==='tune'?title(preset)+' · 调参':'策略详情')+'</h2>'+star(preset)+'</div>';
   const profile='<div class="plProfile"><div class="plRow">'+identity(preset)+'</div><div class="plChips"><em>'+caption+'</em></div></div>';
   const tabs='<div class="plTabs">'+opt('plTab:stats','策略表现',statsTab)+opt('plTab:tune','参数回测',tab==='tune')+opt('plTab:fund','资金试算',tab==='fund')+'</div>';
-  const report=statsTab?overview(origin)+(range()==='all'?fullReport(origin,defaults()):''):tab==='tune'?tuning(r):money(r);
+  const report=statsTab?overview(origin)+(range()==='all'?fullReport(origin,defaults(preset)):''):tab==='tune'?tuning(r):money(r);
   let bottom=statsTab?btn('plTab:tune','调整参数','plPill')+(env==='live'?planButton(true):btn('plTab:fund','试算投入金额','plPill ink')):
     tab==='tune'?(env==='live'?btn('plTab:fund','资金试算','plPill')+planButton(false):btn('plTab:stats','默认参数','plPill')+btn('plTab:fund','按当前参数试算','plPill ink')):
     btn('plTab:tune','调整参数','plPill')+(env==='live'?planButton(false):!changed()?(env==='paper'&&preset==='live'?btn('plTab:stats','查看策略表现','plPill ink'):btn('manage',env==='live'?'选择实盘策略':'管理模拟盘','plPill ink')):btn('plTab:stats','查看原方案表现','plPill ink'));

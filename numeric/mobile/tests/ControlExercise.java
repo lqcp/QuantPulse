@@ -49,6 +49,7 @@ final class ControlExercise extends Exercise {
   private static final String ZHIPU="智谱专版",ROTATE="原版 236 合约轮选";
   private static final String REVIEW="确认参数，填写本金";
   private static final String BASE="{\"days\":60,\"stop\":30,\"samples\":1,\"score\":0,\"usage\":100,\"side\":\"both\"}";
+  private static final String ROTATE_BASE="{\"days\":60,\"stop\":25,\"samples\":1,\"score\":0,\"usage\":100,\"side\":\"both\"}";
   private static final String MIN="{\"days\":60,\"stop\":1,\"samples\":1,\"score\":0,\"usage\":1,\"side\":\"both\"}";
   private static final String MAX="{\"days\":90,\"stop\":100,\"samples\":90,\"score\":50,\"usage\":100,\"side\":\"both\"}";
   private static volatile String expectedParams="";
@@ -380,8 +381,8 @@ final class ControlExercise extends Exercise {
       assert !t.contains("回看")&&!t.contains("最少样本")&&!t.contains("入选分数");
       if(params.equals(BASE))assert t.contains("止损 3.0%")&&t.contains("多空双向")&&t.contains("资金使用比例 100%");
       else assert params.equals(MIN)&&t.contains("止损 0.1%")&&t.contains("多空双向")&&t.contains("资金使用比例 1%");
-    }else if(params.equals(BASE)){
-      assert t.contains("回看 60 天")&&t.contains("止损 3.0%")&&t.contains("最少样本 1");
+    }else if(params.equals(ROTATE_BASE)){
+      assert t.contains("回看 60 天")&&t.contains("止损 2.5%")&&t.contains("最少样本 1");
       assert t.contains("入选分数 > 0.0%")&&t.contains("资金使用比例 100%")&&t.contains("多空双向");
     }else if(params.equals(MAX)){
       assert t.contains("回看 90 天")&&t.contains("止损 10.0%")&&t.contains("最少样本 90");
@@ -426,7 +427,7 @@ final class ControlExercise extends Exercise {
     boolean duplicate=start&&after.containsKey(id),inactive=!start&&!after.containsKey(id);
     if(!duplicate&&!inactive)after.put(id,target);
     int before=submitted;
-    String params=custom==null?BASE:custom;
+    String params=custom==null?(strategy.equals(ROTATE)?ROTATE_BASE:BASE):custom;
     if(custom!=null){
       close();
       assert start&&bridge.loadControl()&&bridge.openPlan(proposal(id,custom));

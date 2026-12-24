@@ -287,7 +287,7 @@ int main(int argc,char**argv){
     check(cfg["venue"].str()=="binance-demo"&&cfg["mode"].str()=="paper"&&cfg["enabled"].flag()&&
 #endif
         cfg["strategy"].str()=="baseline"&&cfg["notional_cap"].num()==1&&cfg["max_delay_seconds"].i()==120&&
-        fabsl(cfg["stop"].num()-.03L)<1e-12L,"configuration guard");
+        hh_control::validBaselineStop(cfg["stop"]),"configuration guard");
     string op=argv[1];
 #ifdef HH_LIVE
     if(op=="--init"){

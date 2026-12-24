@@ -174,7 +174,7 @@ void executionSettings(){
     {
         Scene s;s.start();
         const J doc=readjson(s.path);
-        check(hh_control::parse(doc.dump()).params==Settings{},"approved defaults");
+        check(Settings{}.stop==25 && hh_control::parse(doc.dump()).params==Settings{},"approved 2.5% defaults");
         J broken=doc;broken.erase("params");
         refused([&]{hh_control::parse(broken.dump());},"unsigned defaults");
         for(const char* extra:{"fee","slippage","symbol","leverage"}){
@@ -241,7 +241,7 @@ void executionSettings(){
         check(!running(),"legacy fallback invalidates session");
     }
     cout<<"PASS schedule validation, immutable consent, budget edit, position recovery\n";
-    for(int side:{1,-1})for(int stop:{1,17,30,100}){
+    for(int side:{1,-1})for(int stop:{1,17,25,30,100}){
         Scene s;
         s.settings={90,3,5,stop,40,side==1?"long":"short"};
         s.start();
