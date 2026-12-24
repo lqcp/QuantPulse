@@ -71,6 +71,33 @@ private:
         check(!quoted && count==keys(j),"STRATEGY_JSON");
         return j;
     }
+    // Some strict json-c releases reject raw non-ASCII string bytes.
+    // Escape only the parsing copy, never the bytes used for approval.
+    // Manifest fields are restricted to BMP characters by the registry.
+    static std::string manifestJson(const std::string& raw){
+        std::string out;
+        out.reserve(raw.size());
+        constexpr char hex[]="0123456789abcdef";
+        for(size_t i=0;i<raw.size();){
+            const unsigned char c=raw[i++];
+            if(c=='\\'){
+                check(i<raw.size() && (unsigned char)raw[i]<128,"STRATEGY_JSON");
+                out+=char(c);out+=raw[i++];continue;
+            }
+            if(c<128){out+=char(c);continue;}
+            check(c>=0xc2 && c<=0xef,"STRATEGY_JSON");
+            const int tails=c<0xe0?1:2;
+            unsigned cp=c&(tails==1?31:15);
+            for(int n=0;n<tails;n++){
+                check(i<raw.size() && (raw[i]&0xc0)==0x80,"STRATEGY_JSON");
+                cp=(cp<<6)|(raw[i++]&63);
+            }
+            check((tails==1 || cp>=0x800) && (cp<0xd800 || cp>0xdfff),"STRATEGY_JSON");
+            out+="\\u";
+            for(int shift:{12,8,4,0})out+=hex[(cp>>shift)&15];
+        }
+        return out;
+    }
     static bool validName(const std::string& text){
         if(text.empty() || text.front()==' ' || text.back()==' ')return false;
         size_t count=0;
@@ -185,7 +212,7 @@ private:
               !(st.st_mode&(S_ISUID|S_ISGID)),"STRATEGY_INSTALL");
         std::string raw;
         mf.consume(id.manifest[2],[&](const char* s,size_t n){raw.append(s,n);});
-        const J m=parsePacket(raw);
+        const J m=parsePacket(manifestJson(raw));
         check(m.is_object() && m["abi"].is_integer() && (m["abi"].i()==1||m["abi"].i()==2) &&
               m["engine_id"].is_string() && m["engine_id"].str()==STRATEGY_ID &&
               m["version"].is_string() && m["version"].size()>0 && m["version"].size()<96,"STRATEGY_ABI");

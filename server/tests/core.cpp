@@ -38,6 +38,32 @@ void until(F ok,int ms=8000){
         hh::delay(2);
     }
 }
+// Cross-check the actual Python registry, executable and C++ grant parser.
+// This harness never constructs a venue or touches the service ledger.
+void loadPackage(string folder,string grant,bool bulk){
+    auto id=StrategyPort::inspect(folder);
+    auto run=hh_control::parse(grant);
+    check(run.plugin.dump()==hh::Signals::binding(id).dump(),"package mismatch");
+    hh::Signals signals(id,run.params,folder);
+    until([&]{return signals.idle();});
+    auto market=J::object();
+    const auto symbols=StrategyPort::subscriptions();
+    check(symbols.size()==236,"subscription scope");
+    for(const auto& sym:symbols)market[sym]=J::array({"179.125",now_ms(),now_ms()});
+    const auto first=now_s()/id.cadence*id.cadence;
+    for(int i=0;i<(bulk?1000:1);++i){
+        const auto t=first+i*id.cadence;
+        auto msg=hh::snapshot(J::object(),market,t*1000);
+        check(signals.submit({t,to_string(i),std::move(msg)}),"mailbox busy");
+        check(!signals.submit({t,"duplicate",{}}),"second job accepted");
+        optional<hh::SignalResult> result;
+        until([&]{result=signals.take();return result.has_value();});
+        check(!result->failed && result->slot==t && result->position==to_string(i) &&
+              result->intent["action"].str()=="hold" && signals.permits(*result),"misrouted response");
+    }
+    J h=J::object();signals.health(h);
+    check(h["strategyRestarts"].i()==0&&h["strategyFaults"].i()==0,"unexpected restart");
+}
 void exercise(string folder,string mode,int side){
     Scene scene;
     auto& engine=scene.engine;
@@ -145,6 +171,8 @@ int main(int argc,char** argv){
         queue.emplace();queue->slot=100;
         check(!hh::takeDue(queue,99)&&queue.has_value(),"keep future slot");
         check(hh::takeDue(queue,100).has_value()&&!hh::takeDue(queue,100),"never retry after failed watch");
-        exercise(argv[1],argv[2],stoi(argv[3]));
+        const string mode=argv[2];
+        if(mode=="bulk"||mode=="verify")loadPackage(argv[1],argv[3],mode=="bulk");
+        else exercise(argv[1],mode,stoi(argv[3]));
     }catch(const exception& ex){cerr<<ex.what()<<endl;return 1;}
 }

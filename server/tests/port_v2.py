@@ -132,6 +132,17 @@ def verify(base, venue, single):
     manifest.write_bytes(raw)
     expected = sha256(raw + b'\0' + worker.read_bytes()).hexdigest()
     assert run('inspect') == expected
+    # The registry accepts both native Chinese text and JSON escapes, but an
+    # authorization covers the exact original bytes, including the encoding.
+    utf8 = json.dumps(doc, ensure_ascii=False).encode() + b'\n'
+    manifest.write_bytes(utf8)
+    native = sha256(utf8 + b'\0' + worker.read_bytes()).hexdigest()
+    assert run('inspect') == native != expected
+    assert json.loads(run('hold')) == dict(action='hold')
+    for invalid in (b'\xc0\xaf', b'\xe0\x80\xaf', b'\xed\xa0\x80', b'\xc2', b'\xff', b'\\\xc2\xb7'):
+        manifest.write_bytes(utf8.replace(doc['name'].encode(), invalid))
+        run('inspect', 'STRATEGY_JSON')
+    manifest.write_bytes(raw)
     run('stale', 'STRATEGY_CHANGED')
     run('tamper', 'STRATEGY_CHANGED')
     manifest.write_bytes(raw)
