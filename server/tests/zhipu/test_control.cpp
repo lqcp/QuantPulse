@@ -139,6 +139,9 @@ void manualRecovery(){
     s.api.del(hh::A,{{"clientAlgoId",stop}}); // simulated manual removal on the venue
     s.book.state["pending"]=J::object({{"cid","old-intent"},{"symbol",SYM},{"target",SYM}});
     s.book.state["cleanup"]=stop;
+    refused([&]{freshActivation(s.book,s.batch(),s.now);},"never discard an unknown POST");
+    check(s.engine.pending() && s.api.orders==1,"unknown intent retained");
+    s.book.state.erase("pending"); // simulate independent reconciliation of the old intent
     freshActivation(s.book,s.batch(),s.now);
     check(!s.engine.hasPosition() && !s.engine.pending() && s.book.state["cleanup"].is_null() &&
           s.book.state["handedOver"]["reason"].str()=="HANDOVER","old position adopted");

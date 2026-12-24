@@ -4,6 +4,9 @@
 // Keep the old public stream live while its successor subscribes. The server
 // enforces its own 24-hour limit. A failed preconnect never stops the primary.
 class RollingMarket {
+#ifdef HH_OFFLINE_TEST
+    friend struct MarketSnapshotTest;
+#endif
     using Lock=std::lock_guard<std::mutex>;
     using Stream=std::unique_ptr<MarketStream>;
     const std::vector<std::string> symbols_;
@@ -41,6 +44,11 @@ class RollingMarket {
                 b.trades=trades;
             }
             if(continuous&&a.slot==b.slot&&old.fresh_.count(name)) fresh.insert(name);
+        }
+        // During a continuous overlap the standby can be several events
+        // behind. Never carry a price across a real interruption.
+        if(continuous)for(const auto& [name,tick]:old.latest_){
+            if(old.fresh_.count(name))next.latest_[name].update(tick);
         }
         next.prints_.swap(prints);
         next.fresh_.swap(fresh);
@@ -124,6 +132,10 @@ public:
         out["lastRolloverMs"]=rolls_?J(last_roll_):J();
         out["rolloverErrors"]=failures_;
         return out;
+    }
+    J snapshot(long long now){
+        Lock lock(mutex_);
+        return stop_?J::object():active_->snapshot(now);
     }
     J quote(std::string symbol,long long t){
         Lock lock(mutex_);

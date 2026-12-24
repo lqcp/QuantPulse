@@ -21,3 +21,7 @@ node_modules/
 *.pfx
 *.crt
 *.mobileprovision
+/server/bin/
+/server/strategy/*/worker-demo
+/server/strategy/*/worker-live
+/server/tests/.regress-*/

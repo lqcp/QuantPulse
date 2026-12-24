@@ -77,8 +77,62 @@ struct ExitScene : Scene {
               open[0]["quantity"].str()==fmt(fabsl(api.qty)),"protection on remaining quantity");
     }
 };
+// Return corrupted receipts only after the venue has accepted the entry.
+// A restart must recover the exact original fill, with no second POST.
+struct EntryFault : Fake {
+    int mode=0;
+    J guardedOrder(::Params p,const std::function<bool()>& permit){
+        auto result=Fake::guardedOrder(p,permit);
+        if(mode==0)throw DemoError("rejected",400,-4116);
+        if(mode==1)throw DemoError("rejected",400,-4111);
+        if(mode==2)throw DemoError("timeout",0,0,true);
+        if(mode==3)result["executedQty"]="0";
+        if(mode==4)result["origQty"]="99";
+        if(mode==5)result["executedQty"]="99";
+        return result;
+    }
+};
 inline void exitChecks(){
+    for(int k=0;k<6;++k){
+        Scene x;
+        x.start();
+        EntryFault api;api.mode=k;api.clock_ms=x.now*1000;
+        hh::Engine<EntryFault> first(x.book,api);first.t=x.now;
+        refused([&]{first.enter(SYM,1,J::object({{"opening","50"}}),x.prepare(1),[]{return true;});},
+                "unverified receipt");
+        check(first.pending() && api.orders==1 && !first.hasPosition(),"unresolved entry preserved");
+        Book db(ROOT+"/ledger.db");check(resuming(db.state,active),"resume pending entry");
+        hh::Engine<EntryFault> restarted(db,api);restarted.t=x.now;
+        restarted.watch();
+        check(!restarted.pending()&&api.orders==1&&restarted.hasPosition()&&
+              restarted.validStop(db.state["pos"],api.get("/fapi/v1/openAlgoOrders")[0]),"entry reconciled");
+        auto p=db.state["pos"];p["attempt"]=1;
+        auto other=p;other["id"]=string(CLIENT_PREFIX)+"e"+to_string(x.now+1);
+        check(hh::exit_policy::closeId(p)!=hh::exit_policy::closeId(other),"same fill second collision");
+    }
     using hh::exit_policy::delayMs;
+    {
+        ExitScene x;
+        const auto initial=x.book.state["pos"]["trigger"].str();
+        x.venue.reject=true;
+        for(int i=0;i<6;++i){
+            x.book.state["pos"]["nextExitMs"]=0;
+            refused([&]{x.executor.close("FLAT");},"definitive no fill");
+            x.protectedAt(initial);
+        }
+        Book db(ROOT+"/ledger.db");
+        hh::Engine<ExitVenue> restarted(db,x.venue);restarted.t=x.executor.t+BAR;
+        x.venue.reject=false;
+        for(int i=0;i<99;++i)
+            refused([&]{restarted.close("REVERSE");},"manual review survives restart");
+        refused([&]{restarted.watch();},"review never retries");
+        check(x.venue.attempts.size()==6 && !restarted.pending() &&
+              db.state["pos"]["exitAlert"]["kind"].str()=="EXIT_MANUAL_REVIEW",
+              "bounded retries for a stuck exit");
+        x.protectedAt(initial);
+        x.api.hit();restarted.watch();
+        check(!restarted.hasPosition() && x.venue.attempts.size()==6,"stop still reconciles");
+    }
     check(delayMs(1)==5000 && delayMs(2)==10000 && delayMs(3)==20000 &&
           delayMs(4)==40000 && delayMs(5)==80000 && delayMs(6)==120000 &&
           delayMs(1000)==120000,"bounded retry delay");

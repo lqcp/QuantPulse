@@ -1,10 +1,12 @@
-"""Trusted host bindings for the two APK v14 slots and their strategy metadata.
+"""Trusted execution routes, independent of an installed calculation package.
 
-An installed strategy can narrow numerical limits. It cannot select a unit,
+Legacy packages can narrow numerical limits. No package can select a unit,
 directory, account, ledger, symbol universe, confirmation scope or order prefix.
 Read the current release on demand so failed registration cannot block Stop.
 """
 from dataclasses import dataclass
+from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -51,6 +53,67 @@ SLOTS = (SINGLE, POOL)
 BY_ID = MappingProxyType({s.strategy_id: s for s in SLOTS})
 BY_ENV = MappingProxyType({s.env: s for s in SLOTS})
 BY_RUN = MappingProxyType({s.run: s for s in SLOTS})
+RUNTIME_STATES = frozenset(("STARTING", "READY", "BUSY", "FAULT", "DETACHED", "REVOKED", "OBSERVING"))
+RISK_LIMITS = MappingProxyType({key: LIMITS[key] for key in ("stop", "usage")})
+
+
+def runtime(health):
+    """A valid heartbeat can come from a running core with no attached strategy."""
+    state = health.get("strategyState")
+    if type(state) is not str or state not in RUNTIME_STATES:
+        return {}
+    return dict(strategyState=state, entryAuthorized=(
+        state in ("READY", "BUSY") and health.get("entryAuthorized") is True))
+
+
+def observing(health, venue, now):
+    """An idle core has no activation. Expose its mode, never raw account observations."""
+    return (health.get("strategyState") == "OBSERVING" and health.get("state") == "READ_ONLY"
+            and health.get("venue") == venue and health.get("controlVersion") == 6
+            and health.get("entryAuthorized") is False and "activationId" not in health
+            and "plugin" not in health and type(health.get("at")) is int
+            and -5000 <= now * 1000 - health["at"] <= 20000)
+
+
+def observer_status(folder, venue, now):
+    try:
+        health = metadata(folder / "health.json", 65536)
+        if observing(health, venue, now):
+            return runtime(health)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def confirmed_runtime(registered, permit, health, venue, now):
+    """Expose only state flags for this exact session, never raw health data."""
+    issued = permit.get("issuedAt")
+    if (permit.get("run") is True and type(issued) is int and issued > 0
+            and type(permit.get("id")) is str and re.fullmatch("[0-9a-f]{32}", permit["id"])
+            and registered.matches(permit) and registered.matches(health)
+            and health.get("activationId") == permit["id"]
+            and type(health.get("issuedAt")) is int and health["issuedAt"] == issued
+            and health.get("venue") == venue and health.get("controlVersion") == 6
+            and type(health.get("entryAuthorized")) is bool
+            and type(health.get("at")) is int and health["at"] >= issued * 1000
+            and -5000 <= now * 1000 - health["at"] <= 20000
+            and (venue == "demo" or (permit.get("symbol") == registered.slot.engine_id
+                 and registered.accepts(permit.get("params")) and registered.accepts(health.get("params"))
+                 and permit["params"] == health["params"]))):
+        return runtime(health)
+    return {}
+
+
+def metadata(path, limit):
+    """Bounded local reads. Never follow links or open a FIFO for a blocking read."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        info = os.fstat(src.fileno())
+        _guard(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit)
+        raw = src.read(limit + 1)
+        _guard(len(raw) == info.st_size and _stamp(info) == _stamp(path.lstat()))
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    _guard(type(value) is dict)
+    return value
 
 
 @dataclass(frozen=True)
@@ -59,6 +122,31 @@ class Registration:
     name: str
     version: str
     limits: MappingProxyType
+    strategy_id: str
+    cadence: int = 0
+    digest: str = ""
+
+    @property
+    def binding(self):
+        if self.digest:
+            return dict(id=self.strategy_id, version=self.version,
+                        cadence=self.cadence, digest=self.digest)
+        return None
+
+    def matches(self, record):
+        if not self.digest:
+            return "plugin" not in record
+        p = record.get("plugin")
+        return type(p) is dict and type(p.get("cadence")) is int and p == self.binding
+
+    def risk_params(self, risk):
+        # Keep the legacy ledger shape. Only these two risk controls have meaning
+        # for external workers. They are never interpreted as strategy parameters.
+        if self.digest and type(risk) is dict and risk.keys() == RISK_LIMITS.keys():
+            params = dict(days=60, samples=1, score=0, side="both", **risk)
+            if self.accepts(params):
+                return params
+        return None
 
     def accepts(self, params):
         return (type(params) is dict and set(params) == set(self.limits) | {"side"}
@@ -67,8 +155,16 @@ class Registration:
                         for k, (lo, hi) in self.limits.items()))
 
     def projection(self, params=None):
-        """Publish only reviewed metadata and confirmed six-field parameters."""
-        result = dict(strategyId=self.slot.strategy_id, strategyVersion=self.version,
+        """Publish reviewed metadata and confirmed user settings for the active ABI."""
+        if self.digest:
+            result = dict(strategyId=self.strategy_id, strategyVersion=self.version,
+                          strategyRoute=self.slot.strategy_id, strategyAbi=2,
+                          strategyCadenceSec=self.cadence, pluginDigest=self.digest,
+                          parameterLimits=dict(RISK_LIMITS))
+            if self.accepts(params):
+                result["risk"] = {k: params[k] for k in RISK_LIMITS}
+            return result
+        result = dict(strategyId=self.strategy_id, strategyVersion=self.version,
                       parameterLimits=dict(self.limits))
         if self.accepts(params):
             result["params"] = dict(params)
@@ -90,15 +186,49 @@ def _trusted(info):
     _guard(info.st_uid == os.geteuid() and not info.st_mode & 0o022)
 
 
-def load(slot):
+def _stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+
+@lru_cache(maxsize=6)
+def _hash_worker(path, raw, stamp):
+    # Status polling may inspect one package several times. Reuse only a
+    # completed hash for the exact manifest and unchanged trusted inode.
+    digest = hashlib.sha256(raw + b"\0")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        info = os.fstat(src.fileno())
+        _guard(_stamp(info) == stamp)
+        left = info.st_size
+        while left:
+            data = src.read(min(1 << 20, left))
+            _guard(data)
+            left -= len(data)
+            digest.update(data)
+        _guard(_stamp(os.fstat(src.fileno())) == stamp)
+    return digest.hexdigest()
+
+
+def _worker_digest(directory, venue, raw):
+    path = directory / ("worker-" + venue)
+    info = path.lstat()
+    _trusted(info)
+    _guard(stat.S_ISREG(info.st_mode) and info.st_mode & 0o111 and not info.st_mode & 0o6000
+           and 0 < info.st_size <= 64 * 1024 * 1024)
+    digest = _hash_worker(path, raw, _stamp(info))
+    _guard(_stamp(info) == _stamp(path.lstat()))
+    return digest
+
+
+def load(slot, venue="live"):
     """Reject wrong identities, malformed/untrusted manifests and wider scopes."""
-    _guard(slot in SLOTS)
+    _guard(slot in SLOTS and (venue == "live" or (venue == "demo" and slot == POOL)))
     directory = ROOT / slot.plugin
     for parent in (ROOT, directory):
         info = parent.lstat()
         _trusted(info)
         _guard(stat.S_ISDIR(info.st_mode))
-    fd = os.open(directory / "manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    manifest = directory / "manifest.json"
+    fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as src:
         info = os.fstat(fd)
         _trusted(info)
@@ -106,15 +236,23 @@ def load(slot):
         raw = src.read(4097)
         _guard(len(raw) == info.st_size)
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
-    _guard(type(doc) is dict and set(doc) == {
-        "abi", "engine_id", "strategy_id", "name", "version", "schedule", "limits"})
-    _guard(type(doc["abi"]) is int and doc["abi"] == 1
-           and doc["engine_id"] == slot.engine_id and doc["strategy_id"] == slot.strategy_id
-           and doc["schedule"] == slot.schedule)
+    _guard(type(doc) is dict and type(doc.get("abi")) is int and doc["abi"] in (1, 2))
+    common = {"abi", "engine_id", "strategy_id", "name", "version"}
+    _guard(set(doc) == common | ({"schedule", "limits"} if doc["abi"] == 1 else {"cadence_sec"})
+           and doc["engine_id"] == slot.engine_id)
     name, version = doc["name"], doc["version"]
     _guard(type(name) is str and name == name.strip()
            and re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9 ·_+().（）-]{1,64}", name))
     _guard(type(version) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", version))
+    if doc["abi"] == 2:
+        sid, cadence = doc["strategy_id"], doc["cadence_sec"]
+        _guard(type(sid) is str and re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", sid)
+               and type(cadence) is int and 1 <= cadence <= 86400)
+        digest = _worker_digest(directory, venue, raw)
+        _guard(_stamp(info) == _stamp(manifest.lstat()))
+        fixed = MappingProxyType(dict(RISK_LIMITS, days=(60, 60), samples=(1, 1), score=(0, 0)))
+        return Registration(slot, name, version, fixed, sid, cadence, digest)
+    _guard(doc["strategy_id"] == slot.strategy_id and doc["schedule"] == slot.schedule)
     limits = doc["limits"]
     bounds = SINGLE_LIMITS if slot.single else LIMITS
     _guard(type(limits) is dict and set(limits) == set(bounds))
@@ -122,11 +260,12 @@ def load(slot):
         pair = limits[key]
         _guard(type(pair) is list and len(pair) == 2 and all(type(v) is int for v in pair)
                and low <= pair[0] <= pair[1] <= high)
-    return Registration(slot, name, version, MappingProxyType({k: tuple(v) for k, v in limits.items()}))
+    return Registration(slot, name, version, MappingProxyType({k: tuple(v) for k, v in limits.items()}),
+                        slot.strategy_id)
 
 
-def registration(slot):
+def registration(slot, venue="live"):
     try:
-        return load(slot)
+        return load(slot, venue)
     except (OSError, ValueError, RecursionError):
         return None

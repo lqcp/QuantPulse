@@ -30,7 +30,7 @@ import strategy_registry as registry
 
 
 IP = "192.0.2.1"
-# APK v14 has two fixed host bindings. No command controls a path or unit.
+# These are route keys. A plugin ID never selects a unit or a filesystem path.
 SYMBOL = registry.SINGLE.engine_id
 ZHIPU_SCHEDULE = registry.SINGLE.schedule
 LIVE_TARGETS = {s.strategy_id: s.env for s in registry.SLOTS}
@@ -76,6 +76,29 @@ def valid_params(params, env):
         return False
     registered = registry.registration(registry.BY_ENV[env])
     return registered is not None and registered.accepts(params)
+
+
+def installed(env):
+    if env == "paper":
+        return registry.registration(registry.POOL, "demo")
+    return registry.registration(registry.BY_ENV[env])
+
+
+def approved(env, cmd):
+    """Bind each v2 Start/Budget to both the trusted route and exact package.
+
+    The phone signs the public worker+manifest digest. Legacy commands cannot
+    be interpreted as consent to a replacement v2 package, even with the same ID.
+    """
+    registered = installed(env)
+    require(registered is not None, "not_ready")
+    if registered.digest:
+        require(cmd.get("strategy") == registered.strategy_id and
+                cmd.get("plugin") == registered.digest and
+                (env == "paper" or cmd.get("route") == registered.slot.strategy_id))
+    else:
+        require("plugin" not in cmd and "route" not in cmd)
+    return registered
 
 
 def encode(data):
@@ -263,19 +286,29 @@ def unseal(private_key, job):
     if op == "bind":
         fields.update(("key", "secret"))
         require(matches(KEY, cmd.get("key")) and matches(KEY, cmd.get("secret")), "invalid_key")
-    elif env == "live" and op == "stop" and "strategy" in cmd:
-        fields.add("strategy")
-        require(type(cmd["strategy"]) is str and cmd["strategy"] in LIVE_TARGETS)
+    elif env == "live" and op == "stop" and ("strategy" in cmd or "route" in cmd):
+        # A missing or damaged plugin must never make Stop unavailable.
+        key = "route" if "route" in cmd else "strategy"
+        fields.add(key)
+        require(type(cmd[key]) is str and cmd[key] in LIVE_TARGETS)
+    elif env == "paper" and op == "start":
+        if approved("paper", cmd).digest:
+            fields.update(("strategy", "plugin"))
     elif env == "live" and op in ("start", "budget"):
         # Do not silently reinterpret the old notional-limit confirmation.
         fields.update(("cap", "isolated", "hedge", "strategy"))
-        require(type(cmd.get("strategy")) is str and cmd["strategy"] in LIVE_TARGETS)
+        route = cmd.get("route", cmd.get("strategy"))
+        require(type(route) is str and route in LIVE_TARGETS)
         require(cmd.get("isolated") is True and cmd.get("hedge") is True)
         require(amount(cmd.get("cap")), "invalid_cap")
-        slot = registry.BY_ID[cmd["strategy"]]
-        registered = registry.registration(slot)
-        require(registered is not None, "not_ready")
-        if op == "start":
+        registered = approved(LIVE_TARGETS[route], cmd)
+        slot = registered.slot
+        if registered.digest:
+            fields.update(("route", "plugin"))
+            if op == "start":
+                fields.add("risk")
+                require(registered.risk_params(cmd.get("risk")) is not None)
+        elif op == "start":
             fields.add("params")
             require(registered.accepts(cmd.get("params")))
             if slot.schedule is not None:
@@ -483,13 +516,24 @@ class Controller:
         try:
             raw = read_file(self.verify_directory(env) / "health.json", 65536, False, self.owners[env])
             health = decode(raw)
-            return (health["controlVersion"] == 6 and health["activationId"] == run["id"]
-                    and (env == "paper" or (health.get("venue") == "live"
-                         and valid_params(health.get("params"), env) and health["params"] == run["params"]))
+            registered = installed(env)
+            if not registered:
+                return False
+            venue = "demo" if env == "paper" else "live"
+            if registered.digest:
+                flags = registry.confirmed_runtime(registered, run, health, venue, time.time())
+                return flags.get("strategyState") in ("READY", "BUSY")
+            runtime = registry.runtime(health)
+            return (registered.matches(run) and registered.matches(health)
+                    and ("strategyState" not in health or runtime.get("strategyState") in ("READY", "BUSY"))
+                    and health["controlVersion"] == 6 and health["activationId"] == run["id"]
+                    and health.get("venue") == venue
+                    and (env == "paper" or (registered.accepts(health.get("params"))
+                         and health["params"] == run["params"]))
                     and health["issuedAt"] == run["issuedAt"]
                     and type(health["at"]) is int and health["at"] >= run["issuedAt"] * 1000
                     and -5000 <= int(time.time() * 1000) - health["at"] <= 20000)
-        except (OSError, ValueError, KeyError, Rejected):
+        except (OSError, ValueError, KeyError, Rejected, RecursionError):
             return False
 
     def start(self, env, cmd, job, record=None):
@@ -497,13 +541,17 @@ class Controller:
         require(not os.path.lexists(directory / "PAUSE"), "not_ready")
         require(env == "paper" or not os.path.lexists(directory / "PAUSE_ENTRIES"), "not_ready")
         run = dict(id=cmd["id"], issuedAt=int(time.time()), run=True)
+        registered = approved(env, cmd)
+        if registered.digest:
+            run["plugin"] = registered.binding
         if env in LIVE_SYMBOLS:
-            require(LIVE_TARGETS[cmd["strategy"]] == env)
+            require(LIVE_TARGETS[cmd.get("route", cmd["strategy"])] == env)
             if registry.BY_ENV[env].subdir:
                 for pause in ("PAUSE", "PAUSE_ENTRIES"):
                     require(not os.path.lexists(self.verify_directory("live") / pause), "not_ready")
-            require(valid_params(cmd.get("params"), env))
-            run.update(symbol=LIVE_SYMBOLS[env], notional=cmd["cap"], params=cmd["params"])
+            params = registered.risk_params(cmd.get("risk")) if registered.digest else cmd.get("params")
+            require(registered.accepts(params))
+            run.update(symbol=LIVE_SYMBOLS[env], notional=cmd["cap"], params=params)
             with self.positions_lock() as (shared, lockpath), allocation_lock(directory, create=True) as fd:
                 self.require_idle(env)
                 self.ensure_vacant(env)
@@ -512,6 +560,7 @@ class Controller:
                 self.ensure_vacant(env)
                 same_file(fd, directory / "allocation.lock")
                 same_file(shared, lockpath)
+                require(installed(env) == registered, "not_ready")
                 fresh(job, cmd)
                 run["issuedAt"] = int(time.time())
                 try:
@@ -519,6 +568,7 @@ class Controller:
                 except FileExistsError:
                     raise Rejected("already_running") from None
         else:
+            require(installed(env) == registered, "not_ready")
             fresh(job, cmd)
         # Release the global lock after durable approval, before launching the
         # engine. It must take the same lock for activation and fresh ownership.
@@ -534,6 +584,10 @@ class Controller:
                     if env in LIVE_SYMBOLS:
                         self.require_active(env)
                         require(self.live_run(env) == run, "service_failed")
+                        if registered.digest:
+                            self.activation_state(env, run)
+                    elif registered.digest:
+                        require(decode(read_file(directory / "RUN.json", 2048, False)) == run, "service_failed")
                     break
                 require(time.monotonic() < deadline, "service_failed")
                 time.sleep(1)
@@ -545,10 +599,15 @@ class Controller:
     def live_run(self, env="live"):
         path = self.verify_directory(env) / "RUN.json"
         run = decode(read_file(path, 1024, False))
-        require(set(run) == {"id", "issuedAt", "run", "symbol", "notional", "params"}
+        registered = installed(env)
+        require(registered is not None and registered.matches(run), "not_ready")
+        fields = {"id", "issuedAt", "run", "symbol", "notional", "params"}
+        if registered.digest:
+            fields.add("plugin")
+        require(set(run) == fields
                 and run["run"] is True and run["symbol"] == LIVE_SYMBOLS[env]
                 and type(run["issuedAt"]) is int and matches(ID, run["id"])
-                and amount(run["notional"]) and valid_params(run["params"], env), "not_ready")
+                and amount(run["notional"]) and registered.accepts(run["params"]), "not_ready")
         return run
 
     def ledger(self, env):
@@ -592,10 +651,12 @@ class Controller:
     def activation_state(self, env, run):
         state = self.ledger(env)
         activation = state.get("activation")
+        registered = installed(env)
         require(isinstance(activation, dict) and activation.get("id") == run["id"]
+                and registered is not None and registered.matches(run) and registered.matches(activation)
                 and type(activation.get("issuedAt")) is int
                 and activation["issuedAt"] == run["issuedAt"]
-                and valid_params(activation.get("params"), env) and activation["params"] == run["params"]
+                and registered.accepts(activation.get("params")) and activation["params"] == run["params"]
                 and matches(SETTLED, state.get("allocationPnl")), "not_ready")
         return state
 
@@ -646,19 +707,20 @@ class Controller:
         require(target + principal <= Decimal("99999999.99999999"), "invalid_cap")
         require(target + pnl > 0, "invalid_cap")
         available = self.validate(record["apiKey"], record["secretKey"],
-                                  strategy=cmd["strategy"],sibling=sibling)
+                                  strategy=registry.BY_ENV[env].strategy_id, sibling=sibling)
         hedge = bnb_control.reserved(self.state)
         require(target + pnl + reserved + hedge <= available, "invalid_cap")
         require(self.sibling_claim(env) == claim, "not_ready")
 
     def budget(self, cmd, job, record):
-        env = LIVE_TARGETS[cmd["strategy"]]
+        env = LIVE_TARGETS[cmd.get("route", cmd["strategy"])]
         directory = self.verify_directory(env)
         path = directory / "RUN.json"
         self.require_active(env)
         require(path.exists(), "not_ready")
         with self.positions_lock() as (shared, lockpath), allocation_lock(directory) as fd:
             run = self.live_run(env)
+            require(approved(env, cmd).matches(run), "not_ready")
             require(self.heartbeat(env, run), "not_ready")
             pnl = self.settled_pnl(env, run)
             self.check_capital(env, cmd, record, pnl)
@@ -701,9 +763,9 @@ class Controller:
         if op == "stop":
             if env == "live":
                 try:
-                    self.stop_live(LIVE_TARGETS.get(cmd.get("strategy")))
+                    self.stop_live(LIVE_TARGETS.get(cmd.get("route", cmd.get("strategy"))))
                 finally:
-                    if "strategy" not in cmd and bnb_control.enabled():
+                    if "strategy" not in cmd and "route" not in cmd and bnb_control.enabled():
                         bnb_control.stop(self.state, "live")
             else:
                 self.stop(env)
@@ -725,7 +787,7 @@ class Controller:
                                        "proofHash": digest}, create=True)
             return
         if env == "live":
-            env = LIVE_TARGETS[cmd["strategy"]]
+            env = LIVE_TARGETS[cmd.get("route", cmd["strategy"])]
         self.require_idle(env)
         fresh(job, cmd)
         self.start(env, cmd, job, record if env in LIVE_SYMBOLS else None)
@@ -756,6 +818,58 @@ class Controller:
             if cap is not None:
                 self.db.execute("UPDATE status SET cap=?", (cap,))
             self.db.execute("UPDATE receipt SET result=? WHERE id=?", (code, ident))
+
+    def plugin_status(self, active, paper):
+        """Device confirmation data. Do not guess that a missing package is ABI 1."""
+        plugins, blocked, review = [], [], []
+        for env in (*LIVE_SYMBOLS, "paper"):
+            slot = registry.POOL if env == "paper" else registry.BY_ENV[env]
+            mode = "paper" if env == "paper" else "live"
+            registered = installed(env)
+            if registered is None:
+                blocked.append(mode + "/" + slot.strategy_id)
+                continue
+            busy = running(paper) if env == "paper" else env in active
+            if busy:
+                try:
+                    directory = self.verify_directory(env)
+                    h = decode(read_file(directory / "health.json", 65536, False, self.owners[env]))
+                    session = decode(read_file(directory / "RUN.json", 2048, False))
+                    if (type(h) is dict and type(session) is dict and h.get("exitReview") is True
+                            and h.get("position") is True and h.get("entryAuthorized") is False
+                            and h.get("venue") == ("demo" if env == "paper" else "live")
+                            and type(h.get("at")) is int and -5000 <= time.time()*1000-h["at"] <= 20000
+                            and session.get("run") is True and session.get("id")
+                            and h.get("activationId") == session["id"] and h.get("issuedAt") == session.get("issuedAt")):
+                        review.append(mode + "/" + slot.strategy_id)
+                except (OSError, ValueError, KeyError, Rejected, RecursionError):
+                    pass
+            if not registered.digest:
+                continue
+            item = registered.projection()
+            item.pop("parameterLimits")
+            item.update(name=registered.name, env=mode, running=busy,
+                        entryAuthorized=False, strategyState="UNKNOWN")
+            if busy:
+                try:
+                    directory = self.verify_directory(env)
+                    health = decode(read_file(directory / "health.json", 65536, False, self.owners[env]))
+                    venue = "demo" if env == "paper" else "live"
+                    if registry.observing(health, venue, time.time()):
+                        item.update(registry.runtime(health))
+                    else:
+                        run = decode(read_file(directory / "RUN.json", 2048, False))
+                        flags = registry.confirmed_runtime(registered, run, health, venue, time.time())
+                        require(flags and service(env) == ("active", "enabled"), "not_ready")
+                        if env in LIVE_SYMBOLS:
+                            self.activation_state(env, run)
+                        require(decode(read_file(directory / "RUN.json", 2048, False)) == run, "not_ready")
+                        item.update(flags)
+                except (OSError, ValueError, KeyError, Rejected, RecursionError, subprocess.SubprocessError):
+                    item.update(entryAuthorized=False, strategyState="UNKNOWN")
+            plugins.append(item)
+        return {key: value for key, value in (("plugins", plugins), ("blockedRoutes", blocked),
+                                             ("exitReviewRoutes", review)) if value}
 
     def status(self):
         ident, code, available, cap = self.db.execute("""
@@ -794,7 +908,10 @@ class Controller:
                 require(amount(cap), "not_ready")
             except Exception:
                 ready, cap = False, "0"
-        extras = {}
+        extras = self.plugin_status(active, paper)
+        if extras.get("exitReviewRoutes") or any(p["env"] == "live" and p["running"] and p["strategyState"] not in ("READY", "BUSY")
+               for p in extras.get("plugins", ())):
+            ready = False
         if bnb_control.enabled():
             extras["bnbPaper"] = bnb_control.status(self.state, "paper", ready)
             extras["bnbLive"] = bnb_control.status(self.state, "live", ready and bound)

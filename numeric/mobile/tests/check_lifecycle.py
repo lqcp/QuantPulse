@@ -362,11 +362,12 @@ def run(w,legacy=False):
    public JSONObject optJSONObject(String k){String s=raw(k);return s.startsWith("{")?new JSONObject(s):null;}
    public long optLong(String k,long l){String s=raw(k);return s.matches("[0-9]+")?Long.parseLong(s):l;}
  }''')
- src('org.json.JSONArray','''public class JSONArray{
+ src('org.json.JSONArray',r'''public class JSONArray{
    private final String[] entries;
-   public JSONArray(String s){entries=s.equals("[]")?new String[0]:s.substring(1,s.length()-1).split("(?<=})(?=,)[,]");}
+   public JSONArray(String s){entries=s.equals("[]")?new String[0]:s.substring(1,s.length()-1).split(s.startsWith("[{")?"(?<=\\}),(?=\\{)":",");}
    public int length(){return entries.length;}
-   public JSONObject optJSONObject(int i){return new JSONObject(entries[i]);}
+   public Object opt(int i){String raw=entries[i];return raw.startsWith("\"")?raw.substring(1,raw.length()-1):null;}
+   public JSONObject optJSONObject(int i){return entries[i].startsWith("{")?new JSONObject(entries[i]):null;}
  }''')
  src('cn.gqlab.pulse.BuildConfig','public class BuildConfig{public static final String ENDPOINT="https://invalid.invalid/";}')
  # Only test lifecycle and bridge dispatch here. Never invoke the real updater or token supplier.

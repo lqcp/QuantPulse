@@ -138,12 +138,27 @@ inline bool price(const J& j,long double& value){
 
 class MarketStream {
     friend class RollingMarket;
+#ifdef HH_OFFLINE_TEST
+    friend struct MarketSnapshotTest;
+#endif
     using Lock=std::lock_guard<std::mutex>;
     struct Print {
         long long slot=0, event=0, recv=0, trades=0;
         long double value=0;
         std::string opening;
     };
+    // Closed-bar history and the original first print are kept separately.
+    struct Latest {
+        long long event=0,recv=0,trades=0;
+        std::string price;
+        void update(const Latest& other){
+            if(other.event>event && (other.event/hhws::slot_ms!=event/hhws::slot_ms || other.trades>=trades))
+                *this=other;
+            else if(other.event==event && other.trades==trades && other.price!=price)
+                price.clear(); // conflicting prints, wait for a newer event
+        }
+    };
+    std::map<std::string,Latest> latest_;
     std::mutex mutex_,lifecycle_;
     std::condition_variable wake_;
     std::thread worker_;
@@ -218,6 +233,8 @@ class MarketStream {
         if(p.slot!=t/1000||!p.event) p={t/1000,e,recv,n,o,k["o"].str()};
         else if(p.value!=o) p.opening.clear(); // Disagreeing opens invalidate the entire slot.
         else p.trades=std::max(p.trades,n);
+        auto& last=latest_[s];
+        if(e<=recv+250)last.update({e,recv,n,k["c"].str()});
         fresh_.insert(s);
     }
     void serve(hhws::Wire& ws){
@@ -275,6 +292,12 @@ class MarketStream {
         hhws::Wire ws(ssl.get());
         ws.upgrade();serve(ws);
     }
+    // Caller holds mutex_. Preserve a disputed opening across reconnects,
+    // but a fresh event is required to restore each symbol's latest price.
+    void disconnected(){
+        connected_=false;subscribed_=0;fresh_.clear();latest_.clear();seen_.clear();
+        opened_=last_print_=0;
+    }
     void run(){
         sigset_t blocked;sigemptyset(&blocked);sigaddset(&blocked,SIGPIPE);
         pthread_sigmask(SIG_BLOCK,&blocked,nullptr);
@@ -288,8 +311,7 @@ class MarketStream {
             {
                 Lock lock(mutex_);
                 if(connected_&&mono_ms()-begin>=60000&&!seen_.empty()) backoff=1000;
-                connected_=false;subscribed_=0;fresh_.clear();seen_.clear();
-                opened_=last_print_=0;
+                disconnected();
                 error_=(error&&!stop_)?error:"";
             }
             release();
@@ -333,6 +355,21 @@ public:
         return J::object({{"connected",up},{"requested",names_.size()},{"subscribed",subscribed_},
             {"messages",messages_},{"symbols",seen_.size()},{"current",n},{"latestE",latest_e_?J(latest_e_):J()},
             {"latestMs",latest_ms_?J(latest_ms_):J()},{"reconnects",reconnects_},{"error",error_.empty()?J():J(error_)}});
+    }
+    // [last traded price, exchange event ms, receive ms]. Never expose a
+    // pre-disconnect, stale, conflicting or out-of-scope quote to a worker.
+    J snapshot(long long now){
+        Lock lock(mutex_);
+        J prices=J::object();
+        if(online())for(const auto& [symbol,tick]:latest_){
+            const auto p=prints_.find(symbol);
+            if(!fresh_.count(symbol)||!rotation::allows(symbol)||p==prints_.end()||
+               p->second.opening.empty()||p->second.slot!=now/hhws::slot_ms*BAR||
+               tick.price.empty()||tick.event/hhws::slot_ms!=now/hhws::slot_ms||
+               tick.event<now-5000||tick.event>now+250||tick.recv>now+250||tick.recv<now-5000)continue;
+            prices[symbol]=J::array({tick.price,tick.event,tick.recv});
+        }
+        return prices;
     }
     J quote(std::string symbol,long long t){
         Lock lock(mutex_);

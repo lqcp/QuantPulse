@@ -24,8 +24,15 @@ struct Run {
     long long issuedAt=0;
     string allocation;
     Params params;
+    // Null is reserved for the existing ABI 1 phone protocol.
+    J plugin;
+    long long cadence() const {return plugin.is_null()?BAR:plugin["cadence"].i();}
+    bool bound(const J& activation) const {
+        return activation["plugin"].dump()==plugin.dump();
+    }
     bool sameSession(const Run& other) const {
-        return !id.empty() && id==other.id && issuedAt==other.issuedAt && params==other.params;
+        return !id.empty() && id==other.id && issuedAt==other.issuedAt && params==other.params &&
+               plugin.dump()==other.plugin.dump();
     }
 };
 inline Run active;
@@ -46,13 +53,30 @@ inline Run parse(const string& bytes,const string& expected=runSymbol) {
           r.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")==string::npos,
           "RUN_ID");
 #ifdef HH_LIVE
-    check(j.size()==6 && j["symbol"].is_string() && j["symbol"].str()==expected &&
+    check(j.size()==6+j.contains("plugin") && j["symbol"].is_string() && j["symbol"].str()==expected &&
           j["notional"].is_string() && decimal(j["notional"].str()),"RUN_CAP");
     r.allocation=j["notional"].str();
     r.params=Params::from(j["params"],expected);
 #else
-    check(j.size()==3,"RUN_DEMO_FIELDS");
+    check(j.size()==3+j.contains("plugin"),"RUN_DEMO_FIELDS");
 #endif
+    if(j.contains("plugin")){
+        const auto& pin=j["plugin"];
+        check(pin.is_object() && pin.size()==4 && pin["id"].is_string() &&
+              pin["version"].is_string() && pin["digest"].is_string() &&
+              pin["cadence"].is_integer() && pin["cadence"].i()>=1 &&
+              pin["cadence"].i()<=DAY,"PLUGIN_FIELDS");
+        const auto id=pin["id"].str(),version=pin["version"].str(),hash=pin["digest"].str();
+        check(!id.empty() && id.size()<=48 && id.front()>='a' && id.front()<='z' &&
+              id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-")==string::npos &&
+              !version.empty() && version.size()<=64 &&
+              std::isalnum(static_cast<unsigned char>(version[0])) &&
+              version.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")==string::npos &&
+              hash.size()==64 && hash.find_first_not_of("0123456789abcdef")==string::npos &&
+              r.params.tune.empty() && r.params.days==60 && r.params.samples==1 &&
+              r.params.score==0 && r.params.side=="both", "PLUGIN_PIN");
+        r.plugin=pin;
+    }
     return r;
 }
 inline Run readRun(bool retry=true,const string& base=ROOT,const string& expected=runSymbol) {
@@ -104,7 +128,7 @@ inline string usable(const string& capital,const Params& p) {
     return hh_funds::cash(limited);
 }
 inline string capital(const Run& run,const J& state) {
-    check(Params::from(state["activation"]["params"])==run.params &&
+    check(run.bound(state["activation"]) && Params::from(state["activation"]["params"])==run.params &&
           state["activation"]["id"].str()==run.id && state["activation"]["issuedAt"].i()==run.issuedAt &&
           state["allocationPnl"].is_string() && state["venue"].str()==VENUE && state["symbol"].str()==STRATEGY_ID,
           "ALLOCATION_IDENTITY");
@@ -116,6 +140,7 @@ inline string capital(const Run& run,const J& state) {
 inline bool entryAllowed(const J& plan,const J& state) noexcept {
     try{
         const auto run=current();
+        if(!run.bound(state["activation"]))return false;
 #ifdef HH_LIVE
         return plan["target"].is_string() && rotation::allows(plan["target"].str()) &&
                plan["activationId"].str()==run.id && plan["symbol"].str()==plan["target"].str() &&

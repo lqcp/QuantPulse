@@ -25,8 +25,27 @@ inline void defer(J& p,long long now){
     p["nextExitMs"]=now+delayMs(count+1);
 }
 
+// Repeated terminal no-fills must not generate unlimited market orders.
+// Keep reconciling, and keep the protective stop armed for manual review.
+inline constexpr long long maxNoProgress=6;
+inline bool exhausted(const J& p){
+    return p["exitNoProgress"].i(0)>=maxNoProgress;
+}
+
 inline bool waiting(const J& p,long long now){
     return p["nextExitMs"].i(0)>now;
+}
+
+// Two fills can share a venue timestamp. Use the immutable entry slot
+// in the client ID, never the rounded fill time or a later hold slot.
+inline std::string closeId(const J& p){
+    const std::string prefix=std::string(CLIENT_PREFIX)+"e";
+    const auto entry=p["id"].str();
+    check(entry.size()>prefix.size() && entry.rfind(prefix,0)==0 &&
+          entry.find_first_not_of("0123456789",prefix.size())==std::string::npos,"EXIT_ENTRY_ID");
+    const auto cid=std::string(CLIENT_PREFIX)+"x"+entry.substr(prefix.size())+"_"+p["attempt"].str();
+    check(cid.size()<=36,"EXIT_CLIENT_ID");
+    return cid;
 }
 
 // A replacement on the same slot cannot reuse a canceled stop's client ID.

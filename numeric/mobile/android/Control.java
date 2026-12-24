@@ -20,6 +20,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
@@ -37,6 +38,7 @@ import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -115,13 +117,69 @@ final class Control {
         }
     }
 
+    // Only a validated HTTPS control status can provide a plugin identity. In
+    // particular a WebView proposal cannot select an ABI, a route or a digest.
+    private static final class Plugin {
+        final Strategy route;
+        final String mode, name, id, version, digest, state;
+        final int cadence;
+        final boolean running, authorized;
+
+        Plugin(JSONObject data) throws IOException {
+            if (data == null) throw new IOException();
+            Params.integer(data, "strategyAbi", 2, 2);
+            mode = State.field(data, "env", "live|paper");
+            route = State.field(data, "strategyRoute", "zhipu|rotate236").equals("zhipu")
+                    ? Strategy.ZHIPU : Strategy.ROTATE;
+            if (mode.equals("paper") && route != Strategy.ROTATE) throw new IOException();
+            name = State.field(data, "name", "[\u3400-\u9fffA-Za-z0-9 ·_+().（）-]{1,64}");
+            if (!name.equals(name.trim())) throw new IOException();
+            id = State.field(data, "strategyId", "[a-z][a-z0-9_-]{0,47}");
+            version = State.field(data, "strategyVersion", "[A-Za-z0-9][A-Za-z0-9._-]{0,63}");
+            digest = State.field(data, "pluginDigest", "[a-f0-9]{64}");
+            cadence = Params.integer(data, "strategyCadenceSec", 1, 86400);
+            state = State.field(data, "strategyState", "UNKNOWN|STARTING|READY|BUSY|FAULT|DETACHED|REVOKED|OBSERVING");
+            running = State.flag(data, "running");
+            authorized = State.flag(data, "entryAuthorized");
+            if (authorized && (!running || !(state.equals("READY") || state.equals("BUSY")))) throw new IOException();
+        }
+
+        String label() { return name + " · " + route.id; }
+        String details() {
+            return label() + "\nID  " + id + "  ·  版本  " + version + "\n"
+                    + (route == Strategy.ZHIPU ? "仅 ZHIPUUSDT" : "236 个合约范围内")
+                    + "  ·  决策间隔 " + cadence + " 秒\nSHA-256\n" + digest;
+        }
+    }
+
+    private static final class Risk {
+        final int stop, usage;
+        Risk(int stop, int usage) {
+            this.stop = stop;
+            this.usage = usage;
+        }
+        boolean valid() { return stop >= 1 && stop <= 100 && usage >= 1 && usage <= 100; }
+        String json() { return "{\"stop\":" + stop + ",\"usage\":" + usage + "}"; }
+    }
+
     private static final class Plan {
         final Strategy strategy;
-        final Params params; // Only a new start sets parameters. Budget and stop target the selected strategy.
+        final Params params;
+        final Plugin plugin;
+        final Risk risk;
 
         Plan(Strategy strategy, Params params) {
             this.strategy = strategy;
             this.params = params;
+            plugin = null;
+            risk = null;
+        }
+
+        Plan(Plugin plugin, Risk risk) {
+            strategy = plugin.route;
+            params = null;
+            this.plugin = plugin;
+            this.risk = risk;
         }
 
         static Plan parse(String json) throws Exception {
@@ -229,6 +287,12 @@ final class Control {
         final long asOf;
         final boolean liveBound, liveRunning, paperRunning, busy, ready;
 
+        // Absent routes use the legacy protocol. A null entry explicitly
+        // blocks a route. A malformed catalog must not disable Stop.
+        private final HashMap<String, Plugin> plugins = new HashMap<>();
+        final boolean catalogValid;
+        final java.util.Set<String> exitReview = new java.util.HashSet<>();
+
         State(String body) throws Exception {
             JSONObject d = new JSONObject(body);
             // Withhold the old allow-list target whenever egress cannot be confirmed.
@@ -247,6 +311,53 @@ final class Control {
             busy = flag(d, "busy");
             bnbPaper = d.opt("bnbPaper");
             bnbLive = d.opt("bnbLive");
+            catalogValid = parsePlugins(d);
+        }
+
+        private boolean parsePlugins(JSONObject status) {
+            try {
+                if (status.has("exitReviewRoutes")) {
+                    JSONArray needsReview = status.optJSONArray("exitReviewRoutes");
+                    if (needsReview == null || needsReview.length() > 3) return false;
+                    for (int i = 0; i < needsReview.length(); i++) {
+                        Object value = needsReview.opt(i);
+                        if (!(value instanceof String) || !((String) value).matches("live/(zhipu|rotate236)|paper/rotate236")
+                                || !exitReview.add((String) value)) return false;
+                    }
+                }
+                if (status.has("blockedRoutes")) {
+                    JSONArray blocked = status.optJSONArray("blockedRoutes");
+                    if (blocked == null || blocked.length() > 3) return false;
+                    for (int i = 0; i < blocked.length(); i++) {
+                        Object value = blocked.opt(i);
+                        if (!(value instanceof String) || !((String) value).matches("live/(zhipu|rotate236)|paper/rotate236")
+                                || plugins.containsKey(value)) return false;
+                        plugins.put((String) value, null);
+                    }
+                }
+                if (status.has("plugins")) {
+                    JSONArray installed = status.optJSONArray("plugins");
+                    if (installed == null || installed.length() > 3) return false;
+                    for (int i = 0; i < installed.length(); i++) {
+                        Plugin plugin = new Plugin(installed.optJSONObject(i));
+                        String key = plugin.mode + "/" + plugin.route.id;
+                        if (plugins.containsKey(key) || (plugin.mode.equals("paper")
+                                ? plugin.running != paperRunning : plugin.running && !liveRunning)) return false;
+                        plugins.put(key, plugin);
+                    }
+                }
+                return true;
+            } catch (IOException invalid) {
+                return false;
+            }
+        }
+
+        boolean legacy(String mode, Strategy route) {
+            return catalogValid && !plugins.containsKey(mode + "/" + route.id);
+        }
+
+        Plugin plugin(String mode, Strategy route) {
+            return catalogValid ? plugins.get(mode + "/" + route.id) : null;
         }
 
         private static String field(JSONObject d, String k, String pattern) throws IOException {
@@ -259,6 +370,18 @@ final class Control {
             Object v = d.opt(k);
             if (!(v instanceof Boolean)) throw new IOException();
             return (Boolean) v;
+        }
+
+        // Validate the exact native selection again before serializing it. A
+        // legacy plan may never silently authorize an installed ABI 2 package.
+        boolean approves(String mode, boolean start, Plan plan) {
+            boolean real = mode.equals("live");
+            if (real ? !liveBound || (!start && !liveRunning) : !start || paperRunning) return false;
+            if (plan == null) return !real && legacy(mode, Strategy.ROTATE);
+            if (plan.plugin == null)
+                return real && legacy(mode, plan.strategy) && start == (plan.params != null);
+            return plugin(mode, plan.strategy) == plan.plugin && start != plan.plugin.running
+                    && (real && start ? plan.risk != null && plan.risk.valid() : plan.risk == null);
         }
 
         boolean fresh() {
@@ -512,7 +635,9 @@ final class Control {
         }
         if (panel == null) return;
         if (s != null && panel.proposal != null && live()) {
-            if (s.liveBound && valid(s, "start")) review(s, panel.proposal);
+            if (!s.legacy(env, panel.proposal.strategy))
+                overview(s, "旧卡片不能启动当前策略。请在管理面板核对服务器上的插件和风险设置。");
+            else if (s.liveBound && valid(s, "start")) review(s, panel.proposal);
             else overview(s, !s.liveBound ? "请先绑定 API。绑定后请回到策略广场重新选择参数。"
                     : "本次未启动，已有策略和参数保持不变。");
         } else if (s != null) overview(s, note);
@@ -636,14 +761,30 @@ final class Control {
         Panel p = new Panel(title(), false);
         boolean running = live() ? s.liveRunning : s.paperRunning;
         if (!note.isEmpty()) p.text(note, "ok".equals(s.result) ? INK : RED);
-        p.text((live() ? "实盘基准策略" : "模拟盘基准策略")
-                + (running ? " · 运行中" : " · 未启动"), INK);
+        p.text((live() ? "实盘策略" : "模拟盘策略")
+                + (running ? " · 服务运行中" : " · 未启动"), INK);
         if (live()) {
             p.text("双向持仓 · 逐仓 · 关闭自动追加保证金。策略按各自成交记账，同向共仓有共同强平风险。运行时请勿手动操作策略合约。", MUTED);
             p.text(s.liveBound ? "币安合约 API 已绑定" : "币安合约 API 尚未绑定", MUTED);
             if (s.liveBound) {
                 p.text("上次核验可用资金  " + s.available + " USDT", MUTED);
-                if (running) p.text("智谱和轮选净投入本金合计（不含 BNB）  " + s.cap + " USDT", INK);
+                if (running) p.text((s.legacy(env, Strategy.ZHIPU) && s.legacy(env, Strategy.ROTATE)
+                        ? "智谱和轮选" : "") + "净投入本金合计（不含 BNB）  " + s.cap + " USDT", INK);
+            }
+        }
+        if (!s.catalogValid) p.text("服务器插件信息不完整。请刷新核对，暂停启动及调整本金。", RED);
+        else for (Strategy route : Strategy.values()) {
+            if (!live() && route != Strategy.ROTATE) continue;
+            if (s.exitReview.contains(env + "/" + route.id))
+                p.text(route.id + " 连续平仓未成交，已暂停自动重试。请立即核对交易所持仓、挂单和保护单。", RED);
+            Plugin installed = s.plugin(env, route);
+            if (installed != null) {
+                p.text(installed.details(), INK);
+                p.text(!installed.running ? "服务未启动" : "服务运行中 · " + installed.state
+                        + (installed.authorized && s.fresh() ? " · 已授权开仓" : " · 未确认开仓授权"),
+                        installed.running && (!installed.authorized || !s.fresh()) ? RED : MUTED);
+            } else if (!s.legacy(env, route)) {
+                p.text(route.id + " 插件缺失或损坏，暂停启动及调整本金。", RED);
             }
         }
         if (s.busy) p.text("服务器正在处理请求，请稍后刷新。", MUTED);
@@ -658,13 +799,20 @@ final class Control {
                 p.text("绑定只验证并保存密钥，不会启动策略。", MUTED);
                 p.button("绑定 API", INK, () -> bind(s));
             } else if (live() && s.liveBound) {
-                if (running) p.button("调整单个策略本金", INK, () -> chooseRunning(s, false));
+                if (running && s.catalogValid) p.button("调整单个策略本金", INK, () -> chooseRunning(s, false));
                 p.text("两套策略可同时运行。每套单独确认本金，服务器会拒绝重复启动。", INK);
                 for (Strategy strategy : Strategy.values()) {
-                    p.button("启动" + strategy.name, INK, () -> review(s, new Plan(strategy, Params.defaults(strategy))));
+                    Plugin plugin = s.plugin(env, strategy);
+                    if (plugin != null && !plugin.running)
+                        p.button("启动插件 · " + plugin.label(), INK, () -> amount(s, "start", new Plan(plugin, null)));
+                    else if (s.legacy(env, strategy))
+                        p.button("启动" + strategy.name, INK, () -> review(s, new Plan(strategy, Params.defaults(strategy))));
                 }
             } else if (!live() && !running) {
-                p.button("启动策略", INK, () -> confirm(s, "start", "", null));
+                Plugin plugin = s.plugin(env, Strategy.ROTATE);
+                if (plugin != null) p.button("启动插件 · " + plugin.label(), INK,
+                        () -> confirm(s, "start", "", new Plan(plugin, null)));
+                else if (s.legacy(env, Strategy.ROTATE)) p.button("启动策略", INK, () -> confirm(s, "start", "", null));
             }
         }
         p.button("刷新状态", MUTED, this::refresh);
@@ -728,7 +876,7 @@ final class Control {
     }
 
     private void review(State s, Plan plan) {
-        if (!live() || !s.liveBound || !valid(s, "start")) { refresh(); return; }
+        if (!live() || !s.liveBound || !valid(s, "start") || !s.legacy(env, plan.strategy)) { refresh(); return; }
         Panel p = new Panel("实盘 · 核对策略参数", false);
         p.text(plan.strategy.name, INK);
         p.text(plan.strategy.scope, MUTED);
@@ -745,8 +893,12 @@ final class Control {
         Panel p = new Panel(stop ? "实盘 · 停止单个策略" : "实盘 · 调整单个策略本金", false);
         p.text(stop ? "请选择要停止的策略。另一套策略保持原状。" : "请选择要调整本金的策略。另一套策略的本金保持不变。", INK);
         for (Strategy strategy : Strategy.values()) {
-            Plan selected = new Plan(strategy, null);
-            p.button(strategy.name, stop ? RED : INK, () -> {
+            Plugin plugin = s.plugin(env, strategy);
+            boolean legacy = s.legacy(env, strategy);
+            if (!stop && !legacy && (plugin == null || !plugin.running)) continue;
+            Plan selected = plugin != null ? new Plan(plugin, null) : new Plan(strategy, null);
+            String label = legacy ? strategy.name : plugin != null ? plugin.label() : "交易通道 · " + strategy.id;
+            p.button(label, stop ? RED : INK, () -> {
                 if (stop) confirm(s, "stop", "", selected);
                 else amount(s, "budget", selected);
             });
@@ -757,21 +909,31 @@ final class Control {
 
     private void amount(State s, String op, Plan plan) {
         boolean start = "start".equals(op);
-        if (!live() || !s.liveBound || plan == null || start != (plan.params != null)
-                || (!start && (!"budget".equals(op) || !s.liveRunning)) || !valid(s, op)) { refresh(); return; }
+        if (!live() || !s.liveBound || plan == null || (!start && (!"budget".equals(op) || !s.liveRunning))
+                || !valid(s, op)) { refresh(); return; }
+        boolean plugin = plan.plugin != null;
+        if (plugin ? plan.plugin != s.plugin(env, plan.strategy) || start == plan.plugin.running
+                : !s.legacy(env, plan.strategy) || start != (plan.params != null)) { refresh(); return; }
         String title = start ? "投入本金" : "调整后净投入本金";
-        Panel p = new Panel("实盘 · " + title, false);
-        p.text(plan.strategy.name, INK);
-        p.text(plan.strategy.scope, MUTED);
+        Panel p = new Panel("实盘 · " + title, plugin);
+        if (plugin) p.text(plan.plugin.details(), INK);
+        else {
+            p.text(plan.strategy.name, INK);
+            p.text(plan.strategy.scope, MUTED);
+        }
         // The status cap is an aggregate and cannot be used as an individual starting value.
         if (!start) p.text("填写这一套策略调整后的本金总额。不要填增减差额或两套策略合计。", RED);
         p.text("上次核验账户可用余额  " + s.available + " USDT", MUTED);
         p.text("策略权益为净投入本金加已结算净盈亏。"
-                + (start ? "资金使用比例为策略权益的 " + plan.params.usage + "%。" : "资金使用比例保持不变。")
+                + (!start ? "资金使用比例保持不变。" : plugin ? "请填写止损和资金使用比例。"
+                   : "资金使用比例为策略权益的 " + plan.params.usage + "%。")
                 + "亏损不会自动从其他资金补齐。", MUTED);
         p.text(start ? "请确认已设为双向持仓，交易合约为逐仓且关闭自动追加保证金。"
                      : "只能在策略空仓、没有挂单且结算完成后调整。减少本金会释放策略额度，不会转出钱包资金。", MUTED);
         EditText v = p.input(title + "（USDT）", InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        if (plugin && start) p.text("止损填写千分数 1～100，例如填 25 表示 2.5%。资金使用比例填写整数百分比 1～100。", MUTED);
+        EditText stop = plugin && start ? p.input("止损（‰）", InputType.TYPE_CLASS_NUMBER) : null;
+        EditText usage = plugin && start ? p.input("资金使用比例（%）", InputType.TYPE_CLASS_NUMBER) : null;
         TextView error = p.text("", RED);
         p.button("下一步", INK, () -> {
             String entered = v.getText().toString();
@@ -780,7 +942,14 @@ final class Control {
                 return;
             }
             String cap = new BigDecimal(entered).stripTrailingZeros().toPlainString();
-            confirm(s, op, cap, plan);
+            if (plugin && start) {
+                String a = stop.getText().toString(), b = usage.getText().toString();
+                if (!a.matches("[1-9][0-9]?|100") || !b.matches("[1-9][0-9]?|100")) {
+                    error.setText("止损千分数和资金使用百分比均须为 1～100 的整数。");
+                    return;
+                }
+                confirm(s, op, cap, new Plan(plan.plugin, new Risk(Integer.parseInt(a), Integer.parseInt(b))));
+            } else confirm(s, op, cap, plan);
         });
         p.button("取消", MUTED, this::close);
         p.show();
@@ -790,17 +959,29 @@ final class Control {
         boolean all = "stop_all".equals(op), stop = all || "stop".equals(op), budget = "budget".equals(op);
         boolean protect = live() && !stop;
         // An omitted selection must never silently turn an individual stop into an emergency stop.
-        if (!valid(s, stop ? "stop" : op) || (all && !live()) || (live() && !all) != (plan != null)
-                || (plan != null && "start".equals(op) != (plan.params != null))) { refresh(); return; }
+        if (!valid(s, stop ? "stop" : op) || (all && !live())
+                || (stop ? (live() && !all) != (plan != null) : !s.approves(env, !budget, plan))) { refresh(); return; }
+        Plugin plugin = plan == null ? null : plan.plugin;
+        boolean legacy = plan != null && s.legacy(env, plan.strategy);
         String action = all ? "确认停止全部实盘策略" : stop && live() ? "仅停止该策略"
                 : stop ? "立即停止" : budget ? "确认调整" : "确认启动";
-        Panel p = new Panel((live() ? "实盘" : "模拟盘") + " · " + action, false);
-        p.text(plan != null ? plan.strategy.name : all ? "全部运行中的实盘策略" : "模拟盘基准策略", INK);
-        if (plan != null) p.text(plan.strategy.scope, INK);
-        if (protect && !budget) describeParams(p, plan);
-        if (!live() && !stop) p.text("启动时沿用服务器基准参数。广场中的回测调整不影响交易。", MUTED);
+        Panel p = new Panel((live() ? "实盘" : "模拟盘") + " · " + action, protect && plugin != null);
+        if (plugin != null) {
+            p.text(plugin.details(), INK);
+            if (plan.risk != null)
+                p.text("止损 " + Params.percent(plan.risk.stop) + "  ·  资金使用比例 " + plan.risk.usage + "%", INK);
+            else if (budget) p.text("本次只调整本金，原止损和资金使用比例保持不变。", INK);
+        } else if (legacy) {
+            p.text(plan.strategy.name, INK);
+            p.text(plan.strategy.scope, INK);
+            if (protect && !budget) describeParams(p, plan);
+        } else if (plan != null) p.text("交易通道 · " + plan.strategy.id, INK);
+        else p.text(all ? "全部运行中的实盘策略" : "模拟盘策略", INK);
+        if (!live() && !stop && plugin == null) p.text("启动时沿用服务器基准参数。广场中的回测调整不影响交易。", MUTED);
         if (stop) {
-            if (all) p.text("智谱专版、原版 236 合约轮选和 BNB 手续费对冲将全部停止。已有仓位保留。模拟盘保持原状。", RED);
+            if (all) p.text((s.legacy(env, Strategy.ZHIPU) && s.legacy(env, Strategy.ROTATE)
+                    ? "智谱专版、原版 236 合约轮选" : "全部实盘插件及策略")
+                    + "和 BNB 手续费对冲将全部停止。已有仓位保留。模拟盘保持原状。", RED);
             else if (live()) p.text("只停止这套策略。另一套策略继续按原状态运行。", INK);
             p.text("服务器约每 10 秒检查指令。已发出的请求仍可能完成。已有仓位和挂单保留，已停策略不再止损或平仓。", RED);
             p.text(live() && !all ? "请核对遗留仓位。若与运行中的策略共仓，请勿手动操作同一合约。"
@@ -813,15 +994,30 @@ final class Control {
             p.text("各策略按各自的成交明细记账。币安会合并同账户、同合约、同方向的仓位，共享逐仓保证金和强平风险。"
                     + "运行期间请勿手动操作策略交易的合约。", RED);
             p.text(budget ? "服务器会再次核验策略、资金及空仓状态，调整成功后仅影响后续新开仓。"
-                    : "从下一个半小时节点开始检查信号。策略会自动下真实合约订单，可能造成资金损失。", RED);
+                    : (plugin == null ? "从下一个半小时节点开始检查信号。" : "请核对插件版本和完整摘要。")
+                    + "策略会自动下真实合约订单，可能造成资金损失。", RED);
         } else {
-            p.text("仅向币安 Demo 发送模拟订单。使用原模拟策略和模拟账户可用资金，不适用实盘资金设置。", MUTED);
+            p.text(plugin != null ? "仅向币安 Demo 发送模拟订单。使用模拟账户可用资金，止损 2.5%，不动用实盘资金。"
+                    : "仅向币安 Demo 发送模拟订单。使用原模拟策略和模拟账户可用资金，不适用实盘资金设置。", MUTED);
         }
-        String phrase = protect ? (budget ? "调整" : "启动") + plan.strategy.name : "";
-        EditText typed = protect ? fallback(p, phrase) : null;
+        String phrase = protect ? (budget ? "调整" : "启动") + (plugin == null
+                ? plan.strategy.name : plugin.id + "-" + plugin.digest.substring(0, 8)) : "";
+        EditText typed;
+        if (protect && plugin != null) {
+            p.text("请输入“" + phrase + "”并通过系统锁屏验证。", RED);
+            typed = p.input(phrase, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        } else typed = protect ? fallback(p, phrase) : null;
         TextView error = p.text("", RED);
         p.button(action, stop || live() ? RED : INK, () -> {
-            if (confirmed(typed, phrase, error)) prepare(s, stop ? "stop" : op, cap, plan, null, protect && typed == null);
+            if (!confirmed(typed, phrase, error)) return;
+            if (protect && plugin != null) {
+                KeyguardManager lock = host.getSystemService(KeyguardManager.class);
+                if (lock == null || !lock.isDeviceSecure()) {
+                    error.setText("请先设置系统锁屏密码，当前操作未发送。");
+                    return;
+                }
+            }
+            prepare(s, stop ? "stop" : op, cap, plan, null, protect && (plugin != null || typed == null));
         });
         p.button("取消", MUTED, this::close);
         p.show();
@@ -885,16 +1081,15 @@ final class Control {
 
     // Only the encrypted envelope and non-sensitive confirmation metadata survive the lock screen.
     private static final class Command {
-        final String id, op;
-        final Strategy strategy;
+        final String id, op, label;
         final byte[] body;
         final long created = SystemClock.elapsedRealtime();
         final long asOf;
 
-        Command(String id, String op, Strategy strategy, String box, long asOf) {
+        Command(String id, String op, String label, String box, long asOf) {
             this.id = id;
             this.op = op;
-            this.strategy = strategy;
+            this.label = label;
             this.asOf = asOf;
             body = ascii("{\"id\":\"" + id + "\",\"box\":\"" + box + "\"}");
         }
@@ -909,10 +1104,10 @@ final class Control {
             switch (op) {
                 case "bnb_start": return "服务器已受理启动申请，请刷新对冲状态确认执行结果。";
                 case "bnb_stop": return "服务器已停止 BNB 对冲，已有仓位和挂单保留。";
-                case "start": return strategy == null ? "服务器已确认启动。" : "服务器已确认启动" + strategy.name + "。";
-                case "stop": return (strategy == null ? "服务器已停止策略。" : "已停止" + strategy.name + "。")
+                case "start": return label == null ? "服务器已确认启动。" : "服务器已确认启动" + label + "。";
+                case "stop": return (label == null ? "服务器已停止策略。" : "已停止" + label + "。")
                         + "已有仓位和挂单已保留。";
-                case "budget": return strategy.name + "净投入本金已更新，仅对后续新开仓生效。";
+                case "budget": return label + "净投入本金已更新，仅对后续新开仓生效。";
                 default: return "已验证并绑定 API，策略未启动。";
             }
         }
@@ -932,10 +1127,11 @@ final class Control {
                     || !req.cap.equals(cap) || plan != null || !s.fresh() || s.busy
                     || SystemClock.elapsedRealtime() >= req.until) throw new GeneralSecurityException();
         } else if (!(start || "stop".equals(op) || (real && (budget || bind)))) throw new GeneralSecurityException();
-        else if (funds) {
-            if (plan == null || start != (plan.params != null) || !s.liveBound || (budget && !s.liveRunning)
-                    || !cap.matches(AMOUNT) || new BigDecimal(cap).signum() <= 0) throw new GeneralSecurityException();
-        } else if (!cap.isEmpty() || (plan != null && (!targetedStop || plan.params != null))) {
+        else if (start || budget) {
+            if (!valid(s, op) || !s.approves(mode, start, plan)
+                    || (funds ? !cap.matches(AMOUNT) || new BigDecimal(cap).signum() <= 0 : !cap.isEmpty()))
+                throw new GeneralSecurityException();
+        } else if (!cap.isEmpty() || (plan != null && (!targetedStop || plan.params != null || plan.risk != null))) {
             throw new GeneralSecurityException();
         }
         byte[] random = new byte[16];
@@ -957,11 +1153,26 @@ final class Control {
                 if ("start".equals(req.action)) clear.put(ascii(",\"cap\":\"" + cap
                         + "\",\"rounds\":" + req.rounds + ",\"dedicated\":true"));
             }
-            if (funds || targetedStop) clear.put(ascii(",\"strategy\":\"" + plan.strategy.id + "\""));
+            String label = null;
+            if (plan != null) {
+                if (s.legacy(mode, plan.strategy)) {
+                    label = plan.strategy.name;
+                    clear.put(ascii(",\"strategy\":\"" + plan.strategy.id + "\""));
+                    if (funds && start) clear.put(ascii(",\"params\":" + plan.params.json()));
+                    if (funds && start && plan.strategy == Strategy.ZHIPU)
+                        clear.put(ascii(",\"schedule\":\"zhipu-fixed-20261222-v1\""));
+                } else {
+                    if (real) clear.put(ascii(",\"route\":\"" + plan.strategy.id + "\""));
+                    label = "交易通道 · " + plan.strategy.id;
+                    if (!targetedStop) {
+                        Plugin plugin = plan.plugin;
+                        label = plugin.label() + " · " + plugin.version + " · " + plugin.digest.substring(0, 8);
+                        clear.put(ascii(",\"strategy\":\"" + plugin.id + "\",\"plugin\":\"" + plugin.digest + "\""));
+                        if (funds && start) clear.put(ascii(",\"risk\":" + plan.risk.json()));
+                    }
+                }
+            }
             if (funds) clear.put(ascii(",\"isolated\":true,\"hedge\":true,\"cap\":\"" + cap + "\""));
-            if (funds && start) clear.put(ascii(",\"params\":" + plan.params.json()));
-            if (funds && start && plan.strategy == Strategy.ZHIPU)
-                clear.put(ascii(",\"schedule\":\"zhipu-fixed-20261222-v1\""));
             clear.put((byte) '}');
             RSAPublicKey publicKey = (RSAPublicKey) KeyFactory.getInstance("RSA").generatePublic(
                     new X509EncodedKeySpec(Base64.decode(ControlKey.PUBLIC, Base64.NO_WRAP)));
@@ -971,7 +1182,7 @@ final class Control {
                     "SHA-256", "MGF1", MGF1ParameterSpec.SHA1, PSource.PSpecified.DEFAULT));
             byte[] box = cipher.doFinal(clear.array(), 0, clear.position());
             if (box.length != 512) throw new GeneralSecurityException();
-            return new Command(id, op, plan == null ? null : plan.strategy, Base64.encodeToString(box, Base64.NO_WRAP), s.asOf);
+            return new Command(id, op, label, Base64.encodeToString(box, Base64.NO_WRAP), s.asOf);
         } finally {
             Arrays.fill(clear.array(), (byte) 0);
             Arrays.fill(device, (byte) 0);
@@ -1022,8 +1233,8 @@ final class Control {
             KeyguardManager lock = host.getSystemService(KeyguardManager.class);
             String description = command.op.startsWith("bnb_")
                     ? "实盘 · BNB 手续费对冲 · " + ("bnb_start".equals(command.op) ? "启动" : "停止")
-                    : command.strategy == null ? "确认绑定实盘 API"
-                    : "实盘 · " + command.strategy.name + ("start".equals(command.op) ? " · 启动策略" : " · 调整本金");
+                    : command.label == null ? "确认绑定实盘 API"
+                    : "实盘 · " + command.label + ("start".equals(command.op) ? " · 启动策略" : " · 调整本金");
             Intent intent = lock.createConfirmDeviceCredentialIntent("验证身份", description);
             if (intent != null) {
                 unlocking = command;

@@ -10,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import pgstore
+import strategy_registry as registry
 import subprocess
 import sys
 import time
@@ -309,6 +310,30 @@ def show_demo(d,folder):
         if marker: d['status']='PAUSED'
         d['error']=d.get('error') or 'DEMO_UNAVAILABLE'
         a['error']='DEMO_UNAVAILABLE'
+    package = registry.registration(registry.POOL, "demo")
+    observer = registry.observer_status(folder, "demo", d["asOf"]) if active else {}
+    if package is None:
+        demo.update(ready=False, enabled=False, name="模拟盘 · 未加载")
+        d['enabled']=False
+    elif package.digest:
+        demo.update(package.projection())
+        demo.update(name=package.name, sessions={}, historyScope="route",
+                    entryAuthorized=False, strategyState="UNKNOWN")
+        if active and not observer:
+            try:
+                run=registry.metadata(folder/'RUN.json',2048)
+                health=registry.metadata(folder/'health.json',65536)
+                flags=registry.confirmed_runtime(package,run,health,"demo",d["asOf"])
+                if not flags or registry.metadata(folder/'RUN.json',2048)!=run:
+                    raise ValueError("unconfirmed demo")
+                demo.update(flags)
+                demo["entryAuthorized"]=demo["entryAuthorized"] and demo["enabled"]
+            except (OSError,ValueError,RecursionError):
+                demo.update(enabled=False, strategyState="UNKNOWN")
+                d.update(enabled=False,status="UNKNOWN")
+    if observer:
+        demo.update(observer, enabled=False)
+        d.update(enabled=False, status="UNKNOWN")
     for k in NUMBERS+('wins','losses','position','equity'): d[k]=a[k]
 
 

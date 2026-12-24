@@ -289,21 +289,17 @@ def _money(raw, positive=False):
 def _verified_permit(run, stamp, now):
     # Activation identity stays local. Never return an old session's budget
     # or label a stale projection as currently managed.
-    def meta(name, size):
-        path = _folder(run) / name
-        status = path.lstat()
-        if not stat.S_ISREG(status.st_mode) or not 0 < status.st_size <= size:
-            raise ValueError("bad status file")
-        return _object(path.read_text("utf-8"), size)
     try:
-        permit, health = meta("RUN.json", 2048), meta("health.json", 65536)
+        folder = _folder(run)
+        permit = registry.metadata(folder / "RUN.json", 2048)
+        health = registry.metadata(folder / "health.json", 65536)
         slot = registry.BY_RUN[run]
         registered = registry.registration(slot)
-        if registered is None:
+        if not registered or not registered.matches(permit) or not registered.matches(health):
             return None
         # Pre-v14 snapshots can omit params on both sides. Never publish them
         # from only one side or accept bool/float coercion during comparison.
-        if "params" in permit or "params" in health:
+        if registered.digest or "params" in permit or "params" in health:
             if not (registered.accepts(permit.get("params")) and registered.accepts(health.get("params"))):
                 return None
         target = slot.engine_id
@@ -317,6 +313,10 @@ def _verified_permit(run, stamp, now):
                 and type(health.get("at")) is int and health["at"] >= issued * 1000
                 and -5000 <= now * 1000 - health["at"] <= 30000):
             _money(permit.get("notional"), True)
+            permit["_runtime"] = (registry.confirmed_runtime(registered, permit, health, "live", now)
+                                  if registered.digest else registry.runtime(health))
+            if registered.digest and not permit["_runtime"]:
+                return None
             return permit
     except READ_ERRORS:
         pass
@@ -342,7 +342,8 @@ def _owner_funds(run, account, permit, now, waiting_slot=None):
         params, cleanup = meta.get("params"), state.get("cleanup")
         if permit and "params" in permit:
             registered = registry.registration(slot)
-            if registered is None or not registered.accepts(params) or params != permit["params"]:
+            if (not registered or not registered.matches(permit) or not registered.matches(meta)
+                    or not registered.accepts(params) or params != permit["params"]):
                 raise ValueError("ledger parameter mismatch")
         if waiting_slot is not None:
             # First activation deliberately skips the partial slot. Only a
@@ -454,16 +455,36 @@ def collect():
             status = "STALE"
         elif separated:
             permit = _verified_permit(run, stamp, now)
-            if not permit:
+            if not permit or not registered.matches(permit):
+                permit = None
+                status = "UNKNOWN"
+        elif registered.digest:
+            # The earlier single-view format has no independently verified
+            # route identity. Never attribute it to a new package.
+            status = "UNKNOWN"
+        observer = {}
+        if item_running is True and not permit:
+            try:
+                observer = registry.observer_status(_folder(run), "live", now)
+            except READ_ERRORS:
+                pass
+            if observer:
                 status = "UNKNOWN"
         enabled = item_running is True and status not in ("PAUSED", "UNKNOWN", "STALE", "INACTIVE")
         if separated and "error" not in account:
             try:
-                waiting = bool(permit and status == "INACTIVE" and start <= stamp < start + BAR)
+                cadence = registered.cadence if registered and registered.cadence else BAR
+                slot_start = now // cadence * cadence
+                waiting = bool(permit and status == "INACTIVE" and slot_start <= stamp < slot_start + cadence)
                 summary = _owner_funds(run, account, permit if enabled or waiting else None, now,
-                                       start if waiting else None)
-                if (enabled or waiting) and _verified_permit(run, stamp, now) != permit:
-                    raise ValueError("permit changed")
+                                       slot_start if waiting else None)
+                if enabled or waiting:
+                    # A READY to BUSY transition can occur during a ledger read.
+                    # Use the latest flags but require the exact same grant.
+                    current_permit = _verified_permit(run, stamp, now)
+                    if not current_permit or current_permit != dict(permit, _runtime=current_permit["_runtime"]):
+                        raise ValueError("permit changed")
+                    permit = current_permit
                 if waiting:
                     enabled, status = True, "OFF_SESSION"
                 funds[run] = summary
@@ -484,6 +505,15 @@ def collect():
         if registered:
             params = permit.get("params") if enabled and permit and run in funds else None
             item.update(registered.projection(params))
+            if registered.digest:
+                # The historical series is keyed by the persistent route.
+                item.update(historyScope="route", entryAuthorized=False, strategyState="UNKNOWN")
+            if permit and permit["_runtime"]:
+                item.update(permit["_runtime"])
+                item["entryAuthorized"] = item["entryAuthorized"] and enabled and run in funds
+                if not item["entryAuthorized"]:
+                    account["managed"] = False
+        item.update(observer)
         strategies.append(item)
     main = strategies[0] if current else None
     if main:
