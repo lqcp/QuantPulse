@@ -39,6 +39,7 @@ PY
 # Prove that none of the trading hosts needs a strategy directory.
 mv strategy "$work/plugins"
 "${clean[@]}" make -B -j2 host
+"${clean[@]}" /usr/bin/python3 -B -c 'from execution import bnb_exchange, bnb_session; from market import bnb_public'
 mv "$work/plugins" strategy
 "${clean[@]}" make -B -j2 workers
 targets=(bin/pulse bin/pulse-demo6 bin/pulse-live bin/pulse-rotation
@@ -47,6 +48,8 @@ for target in "${targets[@]}"; do
   [[ -x $target && -s $target && ! -L $target ]] || { echo "Missing server target $target" >&2; exit 1; }
 done
 echo "PASS compiled ${#targets[@]} PostgreSQL server targets"
+"${clean[@]}" /usr/bin/python3 -B tests/test_bnb_session.py
+"${clean[@]}" /usr/bin/python3 -B tests/test_bnb_worker.py
 "${clean[@]}" /usr/bin/python3 -B tests/regress.py
 "${clean[@]}" /usr/bin/python3 -B tests/contract.py
 "${clean[@]}" /usr/bin/python3 -B tests/core.py

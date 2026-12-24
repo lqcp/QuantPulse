@@ -10,10 +10,11 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 HERE=Path(__file__).resolve().parents[1]
-sys.path[:0]=[str(HERE/'monitor'),str(HERE.parent)]
+sys.path[:0]=[str(HERE/'monitor'),str(HERE)]
 import bnb_paper as feed
-from bnb_fee_hedge import runner
-from bnb_fee_hedge.hedge import Market
+from execution import bnb_session as runner
+from strategy.bnb_fee_hedge import runner as policy
+from strategy.bnb_fee_hedge.hedge import Market
 
 T=1798052287
 M=Market(*map(D,("452.8","453.09877893","452.71310575",".01",".01","5","2000",
@@ -33,7 +34,7 @@ def rate(x='0.0001',t=T+1,price='450'):
 class FeedTest(unittest.TestCase):
     def setUp(self):
         self.state=runner.tick(dict(mode='paper',session='a1'*16,state='pending',
-                                    active=True,budget='15.00',rounds=48),now=T,market=M)
+                                    active=True,budget='15.00',rounds=48),now=T,policy=policy,market_provider=lambda: M)
         for name in ('_fills','_rates'):
             p=patch.object(feed,name,return_value=[])
             self.addCleanup(p.stop)
@@ -56,7 +57,7 @@ class FeedTest(unittest.TestCase):
         self.assertEqual([e['kind'] for e in out],['funding','funding','feeUSDT','fee'])
         self.assertEqual([D(e['amount']) for e in out],
                          [D('-.0009'),D('.0018'),D('.036'),D('.00005')])
-        new=runner.tick(self.state,events=out,now=T+10,market=replace(M,asof=T+10))
+        new=runner.tick(self.state,events=out,now=T+10,policy=policy,market_provider=lambda: replace(M,asof=T+10))
         self.assertTrue(new['active'])
         self.assertEqual(D(new['funding']),D('.0009'))
         self.assertEqual(D(new['_ledger']['fundingPaid']),D('.0018'))

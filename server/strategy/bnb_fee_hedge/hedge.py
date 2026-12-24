@@ -1,4 +1,4 @@
-"""BNB 手续费对冲策略预算模型与固定价格模拟。实盘执行由 runner.py 和 exchange.py 负责。
+"""BNB 手续费对冲策略预算模型与固定价格模拟。交易由底座的 execution 模块执行。
 Each book has one immutable allocation. Only recorded fees can trigger refills.
 No hidden transfers from a parent balance. Exact money values use Decimal.
 """
@@ -53,29 +53,6 @@ class Market:
              self.ask,self.mark,self.index,self.step,self.qty_min,self.notional,
              self.qty_max,self.convert_min,self.bnb_min,self.bnb_max,self.usdt_max)):
             raise ValueError("market unavailable")
-    @classmethod
-    def public(cls):
-        from urllib.request import urlopen
-        def read(host,endpoint):
-            with urlopen("https://"+host+".binance.com/"+endpoint,timeout=6) as r:
-                return json.load(r)
-        doc=read("fapi","fapi/v1/exchangeInfo")
-        s=next(t for t in doc["symbols"] if t["symbol"]=="BNBUSDT" and t["status"]=="TRADING")
-        f={a["filterType"]:a for a in s["filters"]}
-        lots=[f["LOT_SIZE"],f["MARKET_LOT_SIZE"]]
-        step=max(D(a["stepSize"]) for a in lots)
-        if any(D(a["stepSize"]) and step%D(a["stepSize"]) for a in lots):
-            raise ValueError("incompatible market lots")
-        c=read("fapi","fapi/v1/convert/exchangeInfo?fromAsset=USDT&toAsset=BNB")
-        c=next(v for v in c if v["fromAsset"]=="USDT" and v["toAsset"]=="BNB")
-        p=read("api","api/v3/ticker/bookTicker?symbol=BNBUSDT")
-        h=read("fapi","fapi/v1/premiumIndex?symbol=BNBUSDT")
-        if h["symbol"]!=s["symbol"] or p["symbol"]!=s["symbol"]: raise ValueError("pair")
-        return cls(D(p["askPrice"]),D(h["markPrice"]),D(h["indexPrice"]),step,
-                   max(D(a["minQty"]) for a in lots),D(f["MIN_NOTIONAL"]["notional"]),
-                   min(D(a["maxQty"]) for a in lots),D(c["fromAssetMinAmount"]),
-                   D(c["toAssetMinAmount"]),D(c["toAssetMaxAmount"]),D(c["fromAssetMaxAmount"]),
-                   int(h["time"])//1000)
     def fresh(self,now):
         if not 0<=now-self.asof<=30: raise ValueError("quote stale")
 
@@ -259,7 +236,9 @@ class PaperHedge:
 if __name__=="__main__":
     import sys,time
     if len(sys.argv) not in (2,3):raise SystemExit("usage: hedge.py BUDGET [ROUND_TRIPS]")
-    m=Market.public()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from market.bnb_public import public_market
+    m=public_market(Market)
     m.fresh(int(time.time()))
     print(json.dumps(dict(market=vars(m),plan=plan(sys.argv[1],m,int(sys.argv[2]) if len(sys.argv)==3 else 48)),default=str,ensure_ascii=False))
 

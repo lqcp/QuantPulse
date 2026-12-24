@@ -4,7 +4,7 @@ Legacy packages can narrow numerical limits. No package can select a unit,
 directory, account, ledger, symbol universe, confirmation scope or order prefix.
 Read the current release on demand so failed registration cannot block Stop.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import json
@@ -14,7 +14,8 @@ import re
 import stat
 from types import MappingProxyType
 
-ROOT = Path("/opt/quantpulse6/current/strategy")
+_INSTALLED_ROOT = Path("/opt/quantpulse6/current/strategy")
+ROOT = _INSTALLED_ROOT
 UNIVERSE = Path("/opt/half_hour_live/native-v11/universe.json")
 UNIVERSE_HASH = "38b21520b16b3097e9abae4652743604554152e16e1831f6ab24150eb49e7e4c"
 
@@ -44,12 +45,46 @@ class Slot:
     def single(self):
         return self.expected == 1
 
+    @property
+    def modes(self):
+        return ("live",) if self.single else ("paper", "live")
+
+
+@dataclass(frozen=True)
+class AccountStrategy:
+    strategy_id: str
+    modes: tuple
+
+    @property
+    def session_modes(self):
+        return tuple(mode for mode in self.modes if mode != "preview")
+
+
+@dataclass(frozen=True)
+class AccountRegistration(AccountStrategy):
+    name: str
+    version: str
+    digest: str
+    folder: Path
+    runner_bytes: bytes = field(repr=False)
+    hedge_bytes: bytes = field(repr=False)
+
+    def matches(self, request):
+        return (type(request) is dict and request.get("mode") in self.session_modes
+                and request.get("strategy") == self.strategy_id
+                and request.get("strategyDigest") == self.digest)
+
 
 SINGLE = Slot("zhipu", "zhipu", "ZHIPUUSDT", "live", "half-hour-live.service",
               "", "hhL6", 1, "zhipu-fixed-20261222-v1")
 POOL = Slot("rotation", "rotate236", "ROTATE236", "rotation", "half-hour-rotation.service",
             "rotation", "hhR11", 236)
+# The catalog covers both scopes. Only single-target slots may select a
+# native engine, symbol universe, order prefix or RUN.json authorization.
+BNB = AccountStrategy("bnb_fee_hedge", ("preview", "paper", "live"))
+ACCOUNT_STRATEGIES = (BNB,)
 SLOTS = (SINGLE, POOL)
+CATALOG = MappingProxyType({s.strategy_id: s for s in SLOTS + ACCOUNT_STRATEGIES})
 BY_ID = MappingProxyType({s.strategy_id: s for s in SLOTS})
 BY_ENV = MappingProxyType({s.env: s for s in SLOTS})
 BY_RUN = MappingProxyType({s.run: s for s in SLOTS})
@@ -182,12 +217,26 @@ def _unique(pairs):
     return obj
 
 
-def _trusted(info):
-    _guard(info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+def _trusted(info, owner):
+    _guard(info.st_uid == owner and not info.st_mode & 0o022)
 
 
 def _stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+
+
+def _trusted_tree(directory):
+    # Installed packages are root-owned, independent of the reading service's
+    # uid. Only an explicitly injected offline tree may belong to the tester.
+    root = ROOT.lstat()
+    owner = root.st_uid
+    _guard(owner == 0 or (ROOT != _INSTALLED_ROOT and owner == os.geteuid()))
+    stamps = {}
+    for path, info in ((ROOT, root), (directory, directory.lstat())):
+        _trusted(info, owner)
+        _guard(stat.S_ISDIR(info.st_mode))
+        stamps[path] = _stamp(info)
+    return owner, stamps
 
 
 @lru_cache(maxsize=6)
@@ -208,10 +257,10 @@ def _hash_worker(path, raw, stamp):
     return digest.hexdigest()
 
 
-def _worker_digest(directory, venue, raw):
+def _worker_digest(directory, venue, raw, owner):
     path = directory / ("worker-" + venue)
     info = path.lstat()
-    _trusted(info)
+    _trusted(info, owner)
     _guard(stat.S_ISREG(info.st_mode) and info.st_mode & 0o111 and not info.st_mode & 0o6000
            and 0 < info.st_size <= 64 * 1024 * 1024)
     digest = _hash_worker(path, raw, _stamp(info))
@@ -219,22 +268,81 @@ def _worker_digest(directory, venue, raw):
     return digest
 
 
+def _account_file(path, owner, limit):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as src:
+        info = os.fstat(src.fileno())
+        _trusted(info, owner)
+        _guard(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+               and 0 < info.st_size <= limit)
+        raw = src.read(limit + 1)
+        _guard(len(raw) == info.st_size and b"\0" not in raw)
+        return raw, _stamp(info)
+
+
+def _account_manifest(raw):
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    _guard(type(doc) is dict and set(doc) == {
+        "strategy_id", "name", "version", "kind", "symbol", "scope",
+        "entrypoint", "modes", "live", "params", "rules", "autoStart"})
+    _guard(doc["strategy_id"] == BNB.strategy_id and doc["kind"] == "fee_hedge"
+           and doc["scope"] == "account" and doc["symbol"] == "BNBUSDT"
+           and doc["entrypoint"] == "runner.py" and doc["modes"] == list(BNB.modes)
+           and doc["live"] is True and doc["autoStart"] is False)
+    _guard(type(doc["name"]) is str and doc["name"] == doc["name"].strip()
+           and re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9 ·_+().（）-]{1,64}", doc["name"]))
+    # 2.0 still bundled an execution loop. Only accept the policy-only API.
+    _guard(type(doc["version"]) is str and re.fullmatch(r"2\.[1-9][0-9]{0,5}\.[0-9]{1,6}", doc["version"]))
+    params = doc["params"]
+    _guard(params == {"budgetUSDT": {"type": "decimal", "decimals": 2, "required": True}}
+           and type(params["budgetUSDT"]["decimals"]) is int
+           and params["budgetUSDT"]["required"] is True)
+    # Policy values belong to the package. Check the metadata contract,
+    # without copying the strategy's thresholds into the control plane.
+    rules = doc["rules"]
+    _guard(type(rules) is dict and set(rules) == {
+        "leverage", "initial_margin_pct", "cash_floor_pct", "add_below_pct",
+        "restore_pct", "release_above_pct", "convert_buffer_pct", "fee_buffer_pct",
+        "taker_pct"} and type(rules["leverage"]) is int
+        and all(type(v) in (int, float) and 0 < v < float("inf") for v in rules.values()))
+    return doc
+
+
+def bnb_registration():
+    """Pin a trusted account package without importing or executing its code."""
+    try:
+        directory = ROOT / BNB.strategy_id
+        owner, stamps = _trusted_tree(directory)
+        folder = directory.resolve(strict=True)
+        parts = []
+        for name, limit in (("manifest.json", 4096), ("runner.py", 262144), ("hedge.py", 262144)):
+            path = directory / name
+            raw, stamps[path] = _account_file(path, owner, limit)
+            parts.append(raw)
+        _guard(all(_stamp(path.lstat()) == stamp for path, stamp in stamps.items()))
+        doc = _account_manifest(parts[0])
+        digest = hashlib.sha256(b"\0".join(parts)).hexdigest()
+        return AccountRegistration(BNB.strategy_id, BNB.modes, doc["name"], doc["version"],
+                                   digest, folder, parts[1], parts[2])
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def load(slot, venue="live"):
     """Reject wrong identities, malformed/untrusted manifests and wider scopes."""
     _guard(slot in SLOTS and (venue == "live" or (venue == "demo" and slot == POOL)))
     directory = ROOT / slot.plugin
-    for parent in (ROOT, directory):
-        info = parent.lstat()
-        _trusted(info)
-        _guard(stat.S_ISDIR(info.st_mode))
+    owner, stamps = _trusted_tree(directory)
     manifest = directory / "manifest.json"
     fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as src:
         info = os.fstat(fd)
-        _trusted(info)
+        _trusted(info, owner)
         _guard(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 4096)
         raw = src.read(4097)
         _guard(len(raw) == info.st_size)
+    stamps[manifest] = _stamp(info)
+    _guard(all(_stamp(path.lstat()) == stamp for path, stamp in stamps.items()))
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     _guard(type(doc) is dict and type(doc.get("abi")) is int and doc["abi"] in (1, 2))
     common = {"abi", "engine_id", "strategy_id", "name", "version"}
@@ -247,9 +355,10 @@ def load(slot, venue="live"):
     if doc["abi"] == 2:
         sid, cadence = doc["strategy_id"], doc["cadence_sec"]
         _guard(type(sid) is str and re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", sid)
+               and sid not in {s.strategy_id for s in ACCOUNT_STRATEGIES}
                and type(cadence) is int and 1 <= cadence <= 86400)
-        digest = _worker_digest(directory, venue, raw)
-        _guard(_stamp(info) == _stamp(manifest.lstat()))
+        digest = _worker_digest(directory, venue, raw, owner)
+        _guard(all(_stamp(path.lstat()) == stamp for path, stamp in stamps.items()))
         fixed = MappingProxyType(dict(RISK_LIMITS, days=(60, 60), samples=(1, 1), score=(0, 0)))
         return Registration(slot, name, version, fixed, sid, cadence, digest)
     _guard(doc["strategy_id"] == slot.strategy_id and doc["schedule"] == slot.schedule)
@@ -265,6 +374,8 @@ def load(slot, venue="live"):
 
 
 def registration(slot, venue="live"):
+    if slot is BNB:
+        return bnb_registration() if venue in BNB.modes else None
     try:
         return load(slot, venue)
     except (OSError, ValueError, RecursionError):

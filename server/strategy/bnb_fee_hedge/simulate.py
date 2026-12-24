@@ -1,7 +1,10 @@
 """Run a no-order BNB fee simulation. Fetch public prices once, then hold them fixed."""
 from decimal import Decimal as D
 import argparse, json, time
-from hedge import PaperHedge, Market, plan, budget, money, RATE, SLACK, UNIT
+if __package__:
+    from .hedge import PaperHedge, Market, plan, budget, money, RATE, SLACK, UNIT
+else:
+    from hedge import PaperHedge, Market, plan, budget, money, RATE, SLACK, UNIT
 
 def simulate(amount,m,now,rounds=48,each=None):
     m.fresh(now)
@@ -41,6 +44,10 @@ if __name__=="__main__":
     a.add_argument("--rounds",type=int,default=48)
     a.add_argument("--each",type=budget)
     args=a.parse_args()
-    market=Market.public()
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from market.bnb_public import public_market
+    market=public_market(Market)
     print(json.dumps(simulate(args.budget,market,int(time.time()),args.rounds,args.each),default=str,ensure_ascii=False))
 

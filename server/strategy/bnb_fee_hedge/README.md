@@ -2,6 +2,12 @@
 
 在「策略广场」打开本策略，输入一次性预算和计划开平轮数。试算展示需要的 BNB 数量、逐仓保证金、预计可覆盖的单轮名义仓位和双边成交额。**输入金额、试算或部署新版本均不会启动交易。**
 
+## 策略与底座的分工
+
+BNB 手续费对冲属于 `server/strategy/bnb_fee_hedge/` 下的账户级策略。策略包中的 `hedge.py` 计算预算和可覆盖量，`runner.py` 根据公开行情及已核对的库存和强平价，给出开仓数量、补币数量和保证金目标。策略决策函数不接收账户凭据或交易适配器。
+
+底座的 `server/monitor/bnb_worker.py` 向会话注入策略及行情获取函数。`server/market/bnb_public.py` 负责查询公开行情和交易规则。`server/execution/bnb_session.py` 负责复核预算及交易限制、写入交易前记录和对账，实盘请求由 `server/execution/bnb_exchange.py` 发送。只有会话通过检查后才会获取行情。行情缺失或过期时会暂停，保留待核对记录。
+
 ## 三种模式
 
 | 模式 | 数据来源与行为 |
@@ -37,17 +43,19 @@
 
 ## 开发与检查
 
-在本目录运行离线测试。测试使用模拟交易所和临时数据。
+从仓库根目录执行以下离线测试。行情、账户和交易回执均使用本地测试数据。
 
 ```bash
-python3 -B -m unittest -v test_hedge test_runner
+(cd server/strategy/bnb_fee_hedge && python3 -B -m unittest -v test_hedge)
+(cd server && python3 -B tests/test_bnb_session.py)
+(cd server && python3 -B tests/test_bnb_paper.py)
 ```
 
-以下命令只读取公开行情与交易规则，不使用账户凭据或下单。示例预算为 15 USDT。
+从仓库根目录执行以下命令可获取一次公开行情与交易规则，试算 15 USDT 预算并按固定价格模拟 48 轮。两条命令均不需要账户凭据，也不会下单。
 
 ```bash
-python3 -B hedge.py 15 48
-python3 -B simulate.py 15 --rounds 48
+python3 -B server/strategy/bnb_fee_hedge/hedge.py 15 48
+python3 -B server/strategy/bnb_fee_hedge/simulate.py 15 --rounds 48
 ```
 
-`simulate.py` 可加 `--each` 指定每轮名义仓位，省略时采用估算上限，输出的 `sentOrders` 应为 0。手机页面和原生接口的构建、测试及版本申请见[仓库说明](../README.md)。
+`simulate.py` 可加 `--each` 指定每轮名义仓位，省略时采用估算上限，输出的 `sentOrders` 应为 0。手机页面和原生接口的构建、测试及版本申请见[仓库说明](../../../README.md)。

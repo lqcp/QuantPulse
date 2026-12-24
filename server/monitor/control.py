@@ -273,7 +273,7 @@ def unseal(private_key, job):
     require(env in ("paper", "live"))
     if op in ("bnb_start","bnb_stop"):
         fields.add("strategy")
-        require(cmd.get("strategy")=="bnb_fee_hedge")
+        require(cmd.get("strategy") == registry.BNB.strategy_id and env in registry.BNB.session_modes)
         if op=="bnb_start":
             fields.update(("cap","rounds","dedicated"))
             require(cmd.get("dedicated") is True)
@@ -749,23 +749,31 @@ class Controller:
             return
         if op == "bnb_start":
             require(bnb_control.enabled(), "not_ready")
+            registered = registry.bnb_registration()
+            require(registered is not None and env in registered.session_modes, "not_ready")
             ip = self.verify_ip(force=True)
             require(ip == "ok", ip)
             if env == "live":
                 require(not bnb_control.reserved(self.state), "already_running")
-                available = self.validate(record["apiKey"], record["secretKey"], binding=True)
-                # Each claim covers the other slot. Count both exactly once.
-                claims = [self.sibling_claim(slot)[1] for slot in LIVE_SYMBOLS]
-                require(sum(claims) + Decimal(cmd["cap"]) <= available, "invalid_cap")
+                # Snapshot both existing allocations under the native position
+                # lock. worker.lock serializes all approvals and changes to caps.
+                with self.positions_lock() as (shared, lockpath):
+                    claims = [self.sibling_claim(slot) for slot in LIVE_SYMBOLS]
+                    available = self.validate(record["apiKey"], record["secretKey"], binding=True)
+                    require(sum(c[1] for c in claims) + Decimal(cmd["cap"]) <= available, "invalid_cap")
+                    require(claims == [self.sibling_claim(slot) for slot in LIVE_SYMBOLS], "not_ready")
+                    same_file(shared, lockpath)
+            require(registry.bnb_registration() == registered, "not_ready")
             fresh(job, cmd)
-            bnb_control.start(self.state, env, cmd)
+            bnb_control.start(self.state, env, dict(cmd, strategyDigest=registered.digest, until=job["until"]))
             return
         if op == "stop":
             if env == "live":
                 try:
                     self.stop_live(LIVE_TARGETS.get(cmd.get("route", cmd.get("strategy"))))
                 finally:
-                    if "strategy" not in cmd and "route" not in cmd and bnb_control.enabled():
+                    if ("strategy" not in cmd and "route" not in cmd
+                            and (bnb_control.enabled() or bnb_control.can_stop(self.state, "live"))):
                         bnb_control.stop(self.state, "live")
             else:
                 self.stop(env)
@@ -912,9 +920,11 @@ class Controller:
         if extras.get("exitReviewRoutes") or any(p["env"] == "live" and p["running"] and p["strategyState"] not in ("READY", "BUSY")
                for p in extras.get("plugins", ())):
             ready = False
-        if bnb_control.enabled():
-            extras["bnbPaper"] = bnb_control.status(self.state, "paper", ready)
-            extras["bnbLive"] = bnb_control.status(self.state, "live", ready and bound)
+        enabled = bnb_control.enabled()
+        bnb_ready = enabled and ready and registry.bnb_registration() is not None
+        for mode, key in (("paper", "bnbPaper"), ("live", "bnbLive")):
+            if enabled or bnb_control.can_stop(self.state, mode):
+                extras[key] = bnb_control.status(self.state, mode, bnb_ready and (mode == "paper" or bound))
         return dict(ip=IP, asOf=int(time.time()), liveBound=bound,
                     liveRunning=bool(active) or bool(bnb_control.reserved(self.state)),
                     paperRunning=running(paper), lastId=ident, result=code,
